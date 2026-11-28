@@ -1,0 +1,435 @@
+import logging
+import random
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from googleapiclient.errors import HttpError
+from sqlalchemy import delete, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.database.session import SessionLocal
+from app.models import Attachment, Email, MailThread, Sender, SyncState
+from app.services.gmail.auth import gmail_client
+from app.services.gmail.mime import ParsedMessage, parse_gmail_message
+from app.services.jobs import job_runner
+
+logger = logging.getLogger(__name__)
+BatchCompleteCallback = Callable[[set[str]], None]
+
+
+class GmailRateLimitError(RuntimeError):
+    """Raised when Gmail continues enforcing a per-user rate limit after backoff."""
+
+
+def _is_quota_rate_limit(error: HttpError) -> bool:
+    status = getattr(error.resp, "status", None)
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    content = getattr(error, "content", b"") or b""
+    if isinstance(content, bytes):
+        content = content.decode("utf-8", errors="replace")
+    body = str(content).casefold()
+    return "ratelimitexceeded" in body or "userratelimitexceeded" in body
+
+
+def _execute(request):
+    max_attempts = 6
+    for attempt in range(max_attempts):
+        try:
+            return request.execute()
+        except HttpError as exc:
+            status = getattr(exc.resp, "status", None)
+            rate_limited = _is_quota_rate_limit(exc)
+            if status not in {429, 500, 502, 503, 504} and not rate_limited:
+                raise
+            if attempt == max_attempts - 1:
+                if rate_limited:
+                    raise GmailRateLimitError(
+                        "Gmail's per-user request limit is still active. Sync progress is saved; wait a minute and retry."
+                    ) from exc
+                raise
+
+            retry_after = 0.0
+            try:
+                retry_after = float(exc.resp.get("retry-after", 0))
+            except (AttributeError, TypeError, ValueError):
+                pass
+            delay = max(retry_after, min(60.0, float(2 ** (attempt + 1))))
+            delay += random.uniform(0, min(1.0, delay * 0.1))
+            logger.warning("Gmail request rate limited; retrying in %.1f seconds (attempt %s/%s)", delay, attempt + 1, max_attempts)
+            time.sleep(delay)
+
+
+def _sync_state(db: Session) -> SyncState:
+    state = db.get(SyncState, 1)
+    if state is None:
+        state = SyncState(id=1, status="disconnected")
+        db.add(state)
+        db.flush()
+    return state
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None) -> None:
+    if "SPAM" in parsed.gmail_labels or "TRASH" in parsed.gmail_labels:
+        existing = db.scalar(select(Email).where(Email.gmail_id == parsed.gmail_id))
+        if existing:
+            db.delete(existing)
+        return
+
+    sender = None
+    if parsed.sender_email:
+        sender = db.scalar(select(Sender).where(Sender.email_address == parsed.sender_email))
+        if sender is None:
+            sender = Sender(email_address=parsed.sender_email, display_name=parsed.sender_name)
+            db.add(sender)
+            db.flush()
+        elif parsed.sender_name and not sender.display_name:
+            sender.display_name = parsed.sender_name
+
+    thread = None
+    if parsed.gmail_thread_id:
+        thread = db.scalar(select(MailThread).where(MailThread.gmail_thread_id == parsed.gmail_thread_id))
+        if thread is None:
+            thread = MailThread(gmail_thread_id=parsed.gmail_thread_id, subject=parsed.subject, message_count=0)
+            db.add(thread)
+            db.flush()
+
+    email = db.scalar(select(Email).where(Email.gmail_id == parsed.gmail_id))
+    is_new = email is None
+    if email is None:
+        email = Email(gmail_id=parsed.gmail_id, sender_email=parsed.sender_email)
+        db.add(email)
+
+    email.thread = thread
+    email.sender = sender
+    email.sender_id = sender.id if sender else None
+    email.sender_email = parsed.sender_email
+    email.sender_name = parsed.sender_name
+    email.recipient = parsed.recipient
+    email.subject = parsed.subject
+    email.body_text = parsed.body_text
+    email.body_html = parsed.body_html
+    email.received_at = parsed.received_at
+    email.snippet = parsed.snippet
+    email.is_read = parsed.is_read
+    email.is_in_inbox = parsed.is_in_inbox
+    email.has_attachments = bool(parsed.attachments)
+    email.gmail_labels = parsed.gmail_labels
+    email.content_hash = parsed.content_hash
+    if generation:
+        email.sync_generation = generation
+
+    if thread:
+        if is_new:
+            thread.message_count = (thread.message_count or 0) + 1
+        existing_last = _utc(thread.last_message_at)
+        existing_first = _utc(thread.first_message_at)
+        if existing_first is None or parsed.received_at < existing_first:
+            thread.first_message_at = parsed.received_at
+        if existing_last is None or parsed.received_at > existing_last:
+            thread.last_message_at = parsed.received_at
+        if not thread.subject:
+            thread.subject = parsed.subject
+
+    if not is_new:
+        email.attachments.clear()
+    for attachment in parsed.attachments:
+        email.attachments.append(
+            Attachment(
+                gmail_attachment_id=attachment.gmail_attachment_id,
+                filename=attachment.filename,
+                mime_type=attachment.mime_type,
+                size_bytes=attachment.size_bytes,
+            )
+        )
+
+
+class GmailSyncService:
+    def __init__(self, gmail=None) -> None:
+        self.gmail = gmail
+        self.batch_size = max(1, min(get_settings().email_batch_size, 500))
+
+    def _client(self):
+        if self.gmail is None:
+            self.gmail = gmail_client()
+        return self.gmail
+
+    def run(
+        self,
+        job_id: int,
+        force_full: bool = False,
+        continue_sync: bool = False,
+        on_batch_complete: BatchCompleteCallback | None = None,
+    ) -> None:
+        gmail = self._client()
+        if continue_sync:
+            job_runner.set_progress(job_id, message="Continuing from the last saved Gmail batch")
+        with SessionLocal() as db:
+            state = _sync_state(db)
+            should_resume_full = bool(state.full_sync_generation)
+            has_history = bool(state.history_id)
+            db.commit()
+
+        try:
+            if force_full or should_resume_full or not has_history:
+                self._full_sync(job_id, gmail, reset=force_full, on_batch_complete=on_batch_complete)
+                return
+
+            try:
+                self._incremental_sync(job_id, gmail, on_batch_complete=on_batch_complete)
+            except HttpError as exc:
+                if getattr(exc.resp, "status", None) != 404:
+                    raise
+                logger.info("Gmail history expired; starting a full resynchronization")
+                self._full_sync(job_id, gmail, reset=True, on_batch_complete=on_batch_complete)
+        except Exception:
+            with SessionLocal() as db:
+                state = _sync_state(db)
+                state.status = "sync_incomplete"
+                db.commit()
+            raise
+
+    def _full_sync(
+        self,
+        job_id: int,
+        gmail,
+        reset: bool,
+        on_batch_complete: BatchCompleteCallback | None = None,
+    ) -> None:
+        with SessionLocal() as db:
+            state = _sync_state(db)
+            if reset:
+                state.full_sync_generation = None
+                state.full_sync_page_token = None
+                state.full_sync_base_history_id = None
+                state.incremental_sync_start_history_id = None
+                state.incremental_sync_page_token = None
+                state.incremental_sync_latest_history_id = None
+                state.status = "syncing"
+                db.commit()
+            if not state.full_sync_generation:
+                state.incremental_sync_start_history_id = None
+                state.incremental_sync_page_token = None
+                state.incremental_sync_latest_history_id = None
+                state.full_sync_generation = str(uuid4())
+                state.full_sync_page_token = None
+                state.full_sync_base_history_id = None
+                db.commit()
+            if not state.full_sync_base_history_id:
+                profile = _execute(gmail.users().getProfile(userId="me"))
+                state.account_email = profile.get("emailAddress")
+                state.full_sync_base_history_id = str(profile.get("historyId") or "") or None
+            generation = state.full_sync_generation
+            page_token = state.full_sync_page_token
+            state.status = "syncing"
+            db.commit()
+
+        estimate = 0
+        try:
+            while True:
+                response = _execute(
+                    gmail.users().messages().list(
+                        userId="me",
+                        includeSpamTrash=False,
+                        maxResults=self.batch_size,
+                        pageToken=page_token,
+                    )
+                )
+                estimate = max(estimate, int(response.get("resultSizeEstimate") or 0))
+                job_runner.set_progress(job_id, total_items=estimate, message=f"Found about {estimate:,} emails")
+                message_refs = response.get("messages") or []
+                details: list[dict] = []
+                failed_page = 0
+                deleted_ids: list[str] = []
+                for item in message_refs:
+                    try:
+                        details.append(
+                            _execute(
+                                gmail.users().messages().get(
+                                    userId="me", id=item["id"], format="full"
+                                )
+                            )
+                        )
+                    except HttpError as exc:
+                        if getattr(exc.resp, "status", None) == 404:
+                            deleted_ids.append(str(item["id"]))
+                        elif _is_quota_rate_limit(exc):
+                            raise
+                        else:
+                            failed_page += 1
+                            logger.warning("Unable to fetch Gmail message %s: %s", item.get("id"), exc)
+
+                next_token = response.get("nextPageToken")
+                with SessionLocal() as db:
+                    state = _sync_state(db)
+                    for detail in details:
+                        _upsert_message(db, parse_gmail_message(detail), generation)
+                    for gmail_id in deleted_ids:
+                        existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
+                        if existing:
+                            db.delete(existing)
+                    # Keep the current page token if one or more message fetches
+                    # failed, so Continue Sync retries this exact batch.
+                    state.full_sync_page_token = page_token if failed_page else next_token
+                    state.status = "sync_incomplete" if failed_page else "syncing"
+                    db.commit()
+
+                processed = len(details) + len(deleted_ids)
+                job_runner.set_progress(
+                    job_id,
+                    failed_delta=failed_page,
+                    completed_delta=processed,
+                    message=f"Processed another {processed:,} emails",
+                )
+                if on_batch_complete and details:
+                    on_batch_complete({str(detail.get("id")) for detail in details if detail.get("id")})
+                if failed_page:
+                    job_runner.set_progress(job_id, message=f"Saved this batch; {failed_page} messages will retry when sync continues")
+                    return
+                if not next_token:
+                    break
+                page_token = next_token
+
+            with SessionLocal() as db:
+                state = _sync_state(db)
+                db.execute(
+                    delete(Email).where(
+                        or_(Email.sync_generation.is_(None), Email.sync_generation != generation)
+                    )
+                )
+                state.history_id = state.full_sync_base_history_id
+                state.status = "connected"
+                state.last_successful_sync_at = datetime.now(UTC)
+                state.full_sync_generation = None
+                state.full_sync_page_token = None
+                state.full_sync_base_history_id = None
+                db.commit()
+            job_runner.set_progress(job_id, message=f"Synced {estimate:,} emails")
+        except Exception:
+            with SessionLocal() as db:
+                state = _sync_state(db)
+                state.status = "sync_incomplete"
+                db.commit()
+            raise
+
+    def _incremental_sync(
+        self,
+        job_id: int,
+        gmail,
+        on_batch_complete: BatchCompleteCallback | None = None,
+    ) -> None:
+        with SessionLocal() as db:
+            state = _sync_state(db)
+            start_history_id = state.incremental_sync_start_history_id or state.history_id
+            account_email = state.account_email
+            if not start_history_id:
+                db.commit()
+                self._full_sync(job_id, gmail, reset=False, on_batch_complete=on_batch_complete)
+                return
+            if not state.incremental_sync_start_history_id:
+                state.incremental_sync_start_history_id = str(start_history_id)
+                state.incremental_sync_latest_history_id = str(start_history_id)
+                state.incremental_sync_page_token = None
+            page_token = state.incremental_sync_page_token
+            latest_history_id = str(state.incremental_sync_latest_history_id or start_history_id)
+            state.status = "syncing"
+            db.commit()
+
+        while True:
+            response = _execute(
+                gmail.users().history().list(
+                    userId="me",
+                    startHistoryId=start_history_id,
+                    maxResults=500,
+                    pageToken=page_token,
+                )
+            )
+            latest_history_id = str(response.get("historyId") or latest_history_id)
+            changed_ids: set[str] = set()
+            deleted_ids: set[str] = set()
+            for record in response.get("history") or []:
+                for key in ("messagesAdded", "labelsAdded", "labelsRemoved"):
+                    for change in record.get(key) or []:
+                        message = change.get("message") or {}
+                        if message.get("id"):
+                            changed_ids.add(str(message["id"]))
+                for change in record.get("messagesDeleted") or []:
+                    message = change.get("message") or {}
+                    if message.get("id"):
+                        deleted_ids.add(str(message["id"]))
+            changed_ids.difference_update(deleted_ids)
+
+            details: list[dict] = []
+            missing_ids: set[str] = set()
+            failed = 0
+            for gmail_id in changed_ids:
+                try:
+                    details.append(
+                        _execute(gmail.users().messages().get(userId="me", id=gmail_id, format="full"))
+                    )
+                except HttpError as exc:
+                    if getattr(exc.resp, "status", None) == 404:
+                        missing_ids.add(gmail_id)
+                    elif _is_quota_rate_limit(exc):
+                        raise
+                    else:
+                        failed += 1
+                        logger.warning("Unable to refresh changed Gmail message %s: %s", gmail_id, exc)
+
+            next_token = response.get("nextPageToken")
+            with SessionLocal() as db:
+                for detail in details:
+                    _upsert_message(db, parse_gmail_message(detail))
+                for gmail_id in deleted_ids | missing_ids:
+                    existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
+                    if existing:
+                        db.delete(existing)
+                state = _sync_state(db)
+                state.incremental_sync_latest_history_id = latest_history_id
+                if failed:
+                    # Retry this same History API page after successful rows have
+                    # been committed; upserts are idempotent.
+                    state.incremental_sync_page_token = page_token
+                    state.status = "sync_incomplete"
+                elif next_token:
+                    state.incremental_sync_page_token = next_token
+                    state.status = "syncing"
+                else:
+                    state.history_id = latest_history_id
+                    state.account_email = account_email or state.account_email
+                    state.last_successful_sync_at = datetime.now(UTC)
+                    state.status = "connected"
+                    state.incremental_sync_start_history_id = None
+                    state.incremental_sync_page_token = None
+                    state.incremental_sync_latest_history_id = None
+                db.commit()
+
+            processed = len(details) + len(deleted_ids) + len(missing_ids)
+            job_runner.set_progress(
+                job_id,
+                total_delta=processed + failed,
+                completed_delta=processed,
+                failed_delta=failed,
+                message=f"Updated {processed:,} changed emails",
+            )
+            if on_batch_complete and details:
+                on_batch_complete({str(detail.get("id")) for detail in details if detail.get("id")})
+            if failed:
+                job_runner.set_progress(job_id, message=f"Saved this batch; {failed} messages will retry when sync continues")
+                return
+            if not next_token:
+                break
+            page_token = next_token

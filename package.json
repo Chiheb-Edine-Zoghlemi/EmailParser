@@ -1,0 +1,12 @@
+{
+  "name": "mailpilot-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first Gmail intelligence workspace",
+  "scripts": {
+    "dev": "node scripts/run.mjs dev",
+    "test": "npm run dev",
+    "build": "npm --prefix frontend run build",
+    "prod": "npm run build && node scripts/run.mjs prod"
+  }
+}
