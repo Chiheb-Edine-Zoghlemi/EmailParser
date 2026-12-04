@@ -103,7 +103,7 @@ export function DashboardPage() {
         <StatCard label="Total emails" value={number(stats.total_emails)} detail={stats.inbox_emails ? `${number(stats.inbox_emails)} in inbox` : 'Across your archive'} icon={Archive} tone="violet" />
         <StatCard label="Unread" value={number(stats.unread_emails)} detail="Need a first look" icon={MailCheck} tone="blue" />
         <StatCard label="Important" value={number(stats.important_emails)} detail="Marked by intelligence" icon={Zap} tone="amber" />
-        <StatCard label="Documents" value={number(stats.document_emails)} detail="Receipts, bookings & more" icon={FileCheck2} tone="green" />
+        <StatCard label="Documents" value={number(stats.document_emails)} detail="Attachments by type" icon={FileCheck2} tone="green" />
         <StatCard label="Needs action" value={number(stats.emails_requiring_action)} detail="Awaiting your response" icon={CircleAlert} tone="rose" />
       </section>
 

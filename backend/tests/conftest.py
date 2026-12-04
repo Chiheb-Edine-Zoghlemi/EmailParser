@@ -1,3 +1,8 @@
+import os
+
+# TestClient sends "Host: testserver"; allow it before the app reads settings.
+os.environ["ALLOWED_HOSTS"] = '["127.0.0.1", "localhost", "testserver"]'
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -25,7 +30,7 @@ def client():
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-MailPilot-Client": "1"}) as test_client:
         yield test_client
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)

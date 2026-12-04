@@ -6,7 +6,7 @@ from sqlalchemy import Integer, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.database.session import get_db
-from app.models import Classification, Email, Keyword
+from app.models import Classification, Email, Entity, Keyword
 from app.schemas.dashboard import EmailDetailResponse, EmailListItem, EmailSearchResponse
 
 router = APIRouter(prefix="/emails", tags=["emails"])
@@ -28,6 +28,7 @@ def _search_statement(
     category: str | None,
     keyword: str | None,
     document_type: str | None,
+    entity: int | None,
     unread: bool | None,
     has_attachments: bool | None,
     requires_action: bool | None,
@@ -72,6 +73,8 @@ def _search_statement(
         statement = statement.where(Email.keywords.any(Keyword.keyword.ilike(f"%{keyword.strip()}%")))
     if document_type:
         statement = statement.where(latest.document_type.ilike(f"%{document_type.strip()}%"))
+    if entity is not None:
+        statement = statement.where(Email.entities.any(Entity.id == entity))
     if unread is not None:
         statement = statement.where(Email.is_read.is_(not unread))
     if has_attachments is not None:
@@ -126,6 +129,7 @@ def search_emails(
     category: str | None = Query(default=None, max_length=100),
     keyword: str | None = Query(default=None, max_length=100),
     document_type: str | None = Query(default=None, max_length=120),
+    entity: int | None = Query(default=None, ge=1),
     unread: bool | None = None,
     has_attachments: bool | None = None,
     requires_action: bool | None = None,
@@ -140,7 +144,7 @@ def search_emails(
 ) -> EmailSearchResponse:
     def execute(use_fts: bool):
         statement = _search_statement(
-            q, sender, category, keyword, document_type, unread, has_attachments, requires_action,
+            q, sender, category, keyword, document_type, entity, unread, has_attachments, requires_action,
             min_importance, min_urgency, date_from, date_to, sort, use_fts,
         )
         count_statement = select(func.count()).select_from(statement.order_by(None).subquery())
@@ -175,6 +179,7 @@ def get_email(email_id: int, db: Session = Depends(get_db)) -> EmailDetailRespon
             selectinload(Email.attachments),
             selectinload(Email.classifications),
             selectinload(Email.thread),
+            selectinload(Email.entities),
         )
     )
     if email is None:
@@ -193,11 +198,16 @@ def get_email(email_id: int, db: Session = Depends(get_db)) -> EmailDetailRespon
             {"filename": item.filename, "mime_type": item.mime_type, "size_bytes": item.size_bytes}
             for item in email.attachments
         ],
+        summary=latest.summary if latest else None,
         reasoning=latest.reasoning if latest else None,
         recommendation=latest.recommendation if latest else None,
         confidence=latest.confidence if latest else None,
         deadline=latest.deadline if latest else None,
         extracted_data=latest.extracted_data or {} if latest else {},
+        entities=[
+            {"id": item.id, "name": item.name, "entity_type": item.entity_type}
+            for item in sorted(email.entities, key=lambda entity: entity.name.casefold())
+        ],
         classification_history=[
             {
                 "id": item.id,

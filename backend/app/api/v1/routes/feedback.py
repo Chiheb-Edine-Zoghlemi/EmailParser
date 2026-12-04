@@ -5,9 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.models import Category, Classification, DocumentType, Email, Entity, KnowledgeFeedback, KnowledgeHistory, Keyword
+from app.models import Category, Classification, DocumentType, Email, Entity, ExtractedLabel, KnowledgeFeedback, KnowledgeHistory, Keyword
 from app.schemas.ai import EmailCorrection
 from app.schemas.dashboard import FeedbackResponse
+from app.services.knowledge.labels import apply_labels
 from app.services.knowledge.resolver import normalize_concept
 
 router = APIRouter(prefix="/emails", tags=["email feedback"])
@@ -79,18 +80,25 @@ def correct_email(
         if entity not in email.entities:
             email.entities.append(entity)
     elif correction_type == "keyword":
-        if previous:
-            old = normalize_concept(previous)
-            email.keywords = [item for item in email.keywords if normalize_concept(item.keyword) != old]
+        # Keywords come from the email's raw labels, so correct those; links
+        # are then rebuilt from them and survive later AI organization.
         normalized = normalize_concept(value)
+        if not normalized:
+            raise HTTPException(status_code=422, detail="Enter a keyword containing letters or numbers")
+        old = normalize_concept(previous) if previous else None
+        for label in list(email.extracted_labels):
+            if label.label_type == "keyword" and label.normalized_name in {old, normalized}:
+                email.extracted_labels.remove(label)
+        db.flush()
+        email.extracted_labels.append(ExtractedLabel(label_type="keyword", name=value[:220], normalized_name=normalized[:240]))
         keyword = db.scalar(select(Keyword).where(Keyword.normalized_keyword == normalized).limit(1))
         if keyword is None:
-            keyword = Keyword(keyword=value, normalized_keyword=normalized)
+            keyword = Keyword(keyword=value, normalized_keyword=normalized, user_defined=True)
             db.add(keyword)
             db.flush()
             db.add(KnowledgeHistory(concept_type="keyword", concept_id=keyword.id, action="created_from_user_correction", new_value=value, source_email_id=email.id))
-        if keyword not in email.keywords:
-            email.keywords.append(keyword)
+        db.flush()
+        apply_labels(db, ("keyword",), [email.id])
     else:
         if latest:
             updated = Classification(
@@ -103,6 +111,7 @@ def correct_email(
                 requires_action=latest.requires_action,
                 requires_reply=latest.requires_reply,
                 deadline=latest.deadline,
+                summary=latest.summary,
                 reasoning=f"Updated by user correction: {correction.feedback or value}",
                 recommendation=latest.recommendation,
                 ai_model="user-correction",

@@ -1,11 +1,12 @@
 from fastapi import APIRouter
 
-from app.api.v1.routes import ai, cleanup, dashboard, emails, explorers, feedback, gmail, health, jobs, knowledge, settings
+from app.api.v1.routes import ai, cleanup, dashboard, emails, entities, explorers, feedback, gmail, health, jobs, knowledge, settings
 
 api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(dashboard.router)
 api_router.include_router(emails.router)
+api_router.include_router(entities.router)
 api_router.include_router(explorers.router)
 api_router.include_router(cleanup.router)
 api_router.include_router(gmail.router)

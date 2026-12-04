@@ -19,7 +19,8 @@ export function SettingsPage() {
   const activeJob = data?.latest_job
   const jobRunning = ['queued', 'running'].includes(activeJob?.status ?? '')
   const busy = jobRunning && ['gmail_sync', 'gmail_sync_continue', 'gmail_full_sync', 'gmail_oauth'].includes(activeJob?.job_type ?? '')
-  const isAiJob = activeJob?.job_type === 'ai_classification' || activeJob?.job_type.startsWith('ai_resync_') === true
+  // Email analysis only; organizing labels shows its own progress in the Knowledge center.
+  const isAiJob = activeJob?.job_type === 'ai_classification'
   const aiBusy = isAiJob && jobRunning
   const syncCanContinue = settings.data?.sync_resume_available === true
   const pendingAnalysis = settings.data?.pending_analysis_emails ?? 0

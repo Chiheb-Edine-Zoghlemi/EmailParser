@@ -28,10 +28,22 @@ AI/knowledge workflow are implemented:
   next batch continues. Analysis progress is saved per email, and Settings can
   continue pending work or start a confirmed full reanalysis.
 - Configurable Gemini structured extraction and validated Pydantic responses.
-- Semantic knowledge matching against a small set of relevant local concepts;
-  aliases, high-confidence subcategories, entities, keywords, and document types
-  can be reused or created while new main categories require review.
-- Knowledge candidate approval/merge/reject workflow and stored user corrections.
+  Each email gets a category, a short summary, general keywords, a document
+  type, entities, and importance and urgency scores.
+- The category, keywords, and document type are stored exactly as extracted
+  (`extracted_labels`). The Knowledge Center maps these raw labels onto a short
+  list of concepts: a label belongs to a concept when you assigned it, when it
+  has the concept's name, or when AI organization placed it there.
+- **Organize with AI** groups every raw label of one kind into a small list,
+  merges duplicates, and reassigns all emails. After each analysis, new labels
+  are placed into the existing list automatically. Concepts you created or
+  edited, and labels you assigned by hand, are never changed by the AI.
+- Knowledge Center tabs for categories, keywords, and document types, each with
+  collapsible **New discoveries** (unassigned labels) and concept lists that you
+  can add to, rename, remove, and reassign labels in.
+- Entities (companies, brands, people, services, organizations) are matched
+  against known entities and can be browsed on the Entities page, with their
+  main senders, categories, documents, and emails.
 - Explicit user rules run before Gemini and override its predictions.
 - Analysis can also be started separately when wanted; email content is sent to
   Gemini only when Gemini configuration is present.
@@ -45,9 +57,12 @@ AI/knowledge workflow are implemented:
   with stored body, attachment metadata, AI reasoning, extracted fields, and
   classification history.
 - Category, keyword, sender, and document explorers with message and unread
-  counts, linked to the matching local email filters.
-- Email detail renders stored HTML in a sandbox, supports remote and available
-  inline images, and shows best-effort sender favicons with initials fallback.
+  counts, linked to the matching local email filters. The Documents page lists
+  only emails with attachments, grouped by document type (invoice, receipt,
+  flight ticket, bank statement, contract, and so on).
+- Email detail renders stored HTML in a sandbox. Inline images always show;
+  remote images (which can act as read receipts) load only after **Show
+  images**. Sender favicons are best effort with an initials fallback.
 - Cleanup Center can scan local Gmail labels for older read Promotions groups,
   dismiss recommendations, and archive a reviewed group with explicit confirmation
   when the Gmail modification scope is enabled.
@@ -74,9 +89,6 @@ py -3.11 -m venv backend\.venv
 python -m pip install -r backend\requirements.txt
 ```
 
-Both `npm run dev` and `npm run prod` prefer `backend\.venv` for backend
-commands. A project-root `.venv` is also accepted as a fallback.
-
 Install frontend dependencies once:
 
 ```powershell
@@ -99,32 +111,49 @@ uses Pydantic structured output; see the [Gemini structured output guide](https:
 
 ## Run locally
 
-Run development mode from the repository root:
+Run every command below from the repository root. The SQLite path in
+`DATABASE_URL` is relative to the current directory, so running from elsewhere
+creates a different database.
+
+### Backend only
+
+Activate the virtual environment, apply migrations, then start FastAPI:
 
 ```powershell
-npm.cmd run dev
+.\backend\.venv\Scripts\Activate.ps1
+python -m alembic -c backend\alembic.ini upgrade head
+python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-This starts FastAPI with reload and Vite together. Press `Ctrl+C` to stop both.
-The frontend runs at `http://127.0.0.1:5173`. The API is at
-`http://127.0.0.1:8000/api/v1`, with interactive documentation at
-`http://127.0.0.1:8000/api/v1/docs`. The backend applies Alembic migrations
-before it starts.
+Add `--reload` to the `uvicorn` command to restart automatically on code changes.
+Migrations only need to be re-run after pulling new ones.
 
-`npm.cmd run test` is also configured as an alias for this same development
-startup command. Frontend unit tests remain available with
-`npm.cmd --prefix frontend test`.
+The API is at `http://127.0.0.1:8000/api/v1`, with interactive documentation at
+`http://127.0.0.1:8000/api/v1/docs`.
 
-Build the frontend and serve it from FastAPI with one command:
+The backend also serves the built frontend. If `frontend/dist` exists when it
+starts, opening `http://127.0.0.1:8000` loads the app. Any path outside `/api`
+falls back to `index.html` so client-side routes work. Build or rebuild the
+frontend with:
 
 ```powershell
-npm.cmd run prod
+npm.cmd run build
 ```
 
-This builds `frontend/dist`, applies database migrations, enables FastAPI's
-static frontend serving for that process, and starts the backend at
-`http://127.0.0.1:8000`. Open that URL to use the production build. The API docs
-remain at `http://127.0.0.1:8000/api/v1/docs`.
+Then restart the backend so it picks up a build that did not exist before. Set
+`SERVE_FRONTEND=false` in `.env` to serve the API only. Without a build, the
+backend logs a warning and serves only the API.
+
+### Frontend only (development server)
+
+```powershell
+npm.cmd run frontend
+```
+
+This starts Vite with hot reload at `http://127.0.0.1:5173`. Vite proxies
+`/api` requests to `http://127.0.0.1:8000`, so start the backend in a second
+terminal when the UI needs live data. To preview a production build without the
+backend, run `npm.cmd --prefix frontend run preview`.
 
 ## Demo preview
 
@@ -146,13 +175,26 @@ frontend-only and is never written to SQLite.
 | `GET` | `/api/v1/jobs/{job_id}` | Poll background job progress |
 | `GET` | `/api/v1/settings/status` | Read non-secret configuration status |
 | `POST` | `/api/v1/ai/classify` | Start classification of unprocessed local messages |
-| `GET` | `/api/v1/knowledge/summary` | Read taxonomy and review counts |
-| `GET` | `/api/v1/knowledge/candidates` | List concepts awaiting review |
+| `GET` | `/api/v1/knowledge/summary` | Count concepts, entities, and unassigned labels |
+| `GET` | `/api/v1/knowledge/sections/{section}` | List a section's concepts with their raw labels, plus new discoveries (`categories`, `keywords`, `documents`) |
+| `POST` | `/api/v1/knowledge/sections/{section}/organize` | Group raw labels with Gemini (`{"mode": "full"}` to rebuild, `"new"` to place unassigned labels only) |
+| `POST` | `/api/v1/knowledge/sections/{section}/labels` | Assign a raw label to a concept, to a new concept, or back to new discoveries |
+| `POST`, `PATCH`, `DELETE` | `/api/v1/knowledge/concepts/{section}[/{id}]` | Add, rename, or remove a concept |
+| `GET` | `/api/v1/knowledge/candidates?concept_type=entity` | List entities awaiting review |
 | `POST` | `/api/v1/knowledge/candidates/{id}/review` | Create, merge, or reject a candidate |
+| `GET` | `/api/v1/entities` | List entities with email counts and aliases |
+| `GET` | `/api/v1/entities/{id}` | Read one entity with its main senders, categories, and document types |
 | `POST` | `/api/v1/emails/{id}/feedback` | Save a user correction |
 
 The frontend API client is in `frontend/src/services/api.ts`. SQLite is only
 accessed by the backend. CORS is limited to the local Vite origin by default.
+
+The API only answers to the host names in `ALLOWED_HOSTS` (default
+`127.0.0.1`, `localhost`, `[::1]`), which blocks DNS-rebinding attacks. Every
+`POST`, `PUT`, `PATCH`, and `DELETE` must send the header
+`X-MailPilot-Client: 1`; the UI does this, and other websites open in your
+browser cannot. Add the header yourself when calling the API from scripts or
+the interactive docs.
 
 ## Database and migrations
 
@@ -170,13 +212,14 @@ are represented as metadata only; attachment downloading is not implemented.
 
 ## Tests
 
-Tests cover dashboard and email search/detail responses, Gmail MIME parsing,
-mocked sync behavior, flat category and semantic alias resolution, and user-rule
-precedence. They have not been run in this implementation pass.
+Backend tests cover dashboard and email search/detail responses, Gmail MIME
+parsing, mocked sync behavior, entity alias resolution, user-rule precedence,
+raw label storage and mapping, AI organization (with a scripted Gemini), the
+Knowledge Center and Entities APIs, the Documents explorer, and the API's host
+and header checks.
 
 ```powershell
 python -m pytest
-cd frontend
 npm.cmd test
 ```
 

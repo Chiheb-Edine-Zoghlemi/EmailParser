@@ -111,22 +111,54 @@ export interface KnowledgeSummary {
   entity_count: number
   keyword_count: number
   document_type_count: number
-  pending_review_count: number
-  new_discoveries_count: number
-  recent_candidates: KnowledgeCandidate[]
+  unassigned_label_count: number
+  pending_entity_review_count: number
 }
+
+export type KnowledgeSectionId = 'categories' | 'keywords' | 'documents'
 
 export interface KnowledgeConcept {
   id: number
   name: string
   description: string | null
   email_count: number
+  user_defined: boolean
 }
 
-export interface KnowledgeConcepts {
-  categories: KnowledgeConcept[]
-  keywords: KnowledgeConcept[]
-  documents: KnowledgeConcept[]
+export interface KnowledgeLabel {
+  name: string
+  email_count: number
+  /** How the raw label is matched: assigned by the user, same name as the concept, or placed by AI. */
+  assigned_by: 'user' | 'name' | 'ai' | null
+}
+
+export interface KnowledgeConceptDetail extends KnowledgeConcept {
+  labels: KnowledgeLabel[]
+}
+
+export interface KnowledgeSection {
+  section: KnowledgeSectionId
+  concepts: KnowledgeConceptDetail[]
+  discoveries: KnowledgeLabel[]
+  label_count: number
+  assigned_label_count: number
+}
+
+export interface EntityItem {
+  id: number
+  name: string
+  entity_type: string
+  description: string | null
+  email_count: number
+  unread_count: number
+  last_email_at: string | null
+  aliases: string[]
+}
+
+export interface EntityDetail extends EntityItem {
+  top_senders: { email: string; name: string | null; email_count: number }[]
+  categories: { name: string; email_count: number }[]
+  document_types: { name: string; email_count: number }[]
 }
 
 export interface EmailListItem {
@@ -155,6 +187,8 @@ export interface EmailDetail extends EmailListItem {
   body_html: string
   gmail_labels: string[]
   attachments: { filename: string; mime_type: string | null; size_bytes: number | null }[]
+  entities: { id: number; name: string; entity_type: string }[]
+  summary: string | null
   reasoning: string | null
   recommendation: string | null
   confidence: number | null

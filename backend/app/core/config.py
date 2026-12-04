@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite:///./data/mailpilot.db"
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
-    serve_frontend: bool = False
+    # Host names the API answers to. Anything else is rejected, which blocks
+    # DNS-rebinding attacks from web pages that point their domain at 127.0.0.1.
+    allowed_hosts: list[str] = ["127.0.0.1", "localhost", "[::1]"]
+    serve_frontend: bool = True
     log_level: str = "INFO"
     gmail_credentials_file: str = "credentials/credentials.json"
     gmail_token_file: str = "credentials/token.json"

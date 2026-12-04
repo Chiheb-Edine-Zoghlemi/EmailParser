@@ -10,6 +10,7 @@ import {
   Shapes,
   Sparkles,
   Tag,
+  UsersRound,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -28,7 +29,8 @@ export const navigationItems: NavigationItem[] = [
   { label: 'Categories & Explorer', to: '/categories', icon: Shapes },
   { label: 'Keywords', to: '/keywords', icon: Tag },
   { label: 'Companies & Senders', to: '/senders', icon: Building2 },
-  { label: 'Receipts & Documents', to: '/documents', icon: FileText },
+  { label: 'Entities', to: '/entities', icon: UsersRound },
+  { label: 'Documents', to: '/documents', icon: FileText },
   { label: 'Cleanup Center', to: '/cleanup', icon: Sparkles, countKey: 'cleanup' },
   { label: 'Knowledge Center', to: '/knowledge', icon: Lightbulb, countKey: 'knowledge' },
   { label: 'Settings', to: '/settings', icon: Settings2 },

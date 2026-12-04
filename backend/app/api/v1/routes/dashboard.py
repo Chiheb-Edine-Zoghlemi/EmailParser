@@ -5,7 +5,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.models import Category, Classification, CleanupProposal, Email, KnowledgeCandidate, ProcessingJob, SyncState
+from app.models import Category, Classification, CleanupProposal, Email, ProcessingJob, SyncState
 from app.models.models import email_categories
 from app.schemas.dashboard import (
     CategorySummary,
@@ -14,6 +14,7 @@ from app.schemas.dashboard import (
     JobSummary,
 )
 from app.services.jobs import job_runner
+from app.services.knowledge.labels import unassigned_label_count
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
@@ -52,7 +53,8 @@ def get_dashboard(db: Session = Depends(get_db)) -> DashboardResponse:
         db,
         select(func.count())
         .select_from(latest_rows)
-        .where(latest_rows.c.document_type.is_not(None)),
+        .join(Email, Email.id == latest_rows.c.email_id)
+        .where(latest_rows.c.document_type.is_not(None), Email.has_attachments.is_(True)),
     )
     cleanup_count = _count(
         db,
@@ -93,10 +95,7 @@ def get_dashboard(db: Session = Depends(get_db)) -> DashboardResponse:
             emails_requiring_action=requires_action,
             cleanup_proposals=cleanup_count,
             unclassified_emails=max(total - classified, 0),
-            pending_knowledge_reviews=_count(
-                db,
-                select(func.count(KnowledgeCandidate.id)).where(KnowledgeCandidate.status == "pending_review"),
-            ),
+            pending_knowledge_reviews=unassigned_label_count(db),
             classification_coverage=round((classified / total) * 100, 1) if total else 0,
         ),
         categories=[CategorySummary.model_validate(row._mapping) for row in category_rows],

@@ -114,9 +114,9 @@ export function AppShell() {
 
   useEffect(() => {
     if (latestJobId === undefined || ['queued', 'running'].includes(latestJobStatus ?? '')) return
-    void queryClient.invalidateQueries({ queryKey: ['explorer'] })
-    void queryClient.invalidateQueries({ queryKey: ['emails'] })
-    void queryClient.invalidateQueries({ queryKey: ['email'] })
+    for (const key of ['explorer', 'emails', 'email', 'knowledge-summary', 'knowledge-section', 'entities', 'entity', 'entity-candidates']) {
+      void queryClient.invalidateQueries({ queryKey: [key] })
+    }
   }, [latestJobId, latestJobStatus, queryClient])
 
   return (

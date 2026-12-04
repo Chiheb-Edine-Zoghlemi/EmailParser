@@ -16,6 +16,7 @@ from app.services.gmail.auth import (
 from app.services.gmail.sync import GmailSyncService
 from app.services.intelligence.classification import classify_pending_emails
 from app.services.jobs import JobAlreadyRunning, job_runner
+from app.services.knowledge.organizer import organize_new_labels
 
 router = APIRouter(prefix="/gmail", tags=["gmail"])
 logger = logging.getLogger(__name__)
@@ -59,6 +60,8 @@ def _sync_and_analyze(job_id: int, full_resync: bool, continue_sync: bool) -> No
             # Preserve the sync error as the job result, but try to analyze any
             # messages already committed before the sync interruption.
             logger.exception("Could not analyze imported emails after the sync interruption")
+        # Place newly extracted labels into the Knowledge Center's groups.
+        organize_new_labels(job_id)
     elif sync_error is None:
         job_runner.set_progress(job_id, message="Sync finished. Configure Gemini to analyze newly imported emails.")
 

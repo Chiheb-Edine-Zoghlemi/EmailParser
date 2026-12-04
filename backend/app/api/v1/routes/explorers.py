@@ -67,6 +67,8 @@ def get_explorer(
             .order_by(func.count(Email.id).desc(), Email.sender_email.asc())
         ).all()
     else:
+        # Documents: emails that carry attachments, grouped by what kind of
+        # document they are (invoice, receipt, flight ticket, contract, ...).
         latest_ids, latest = _latest_classifications()
         rows = db.execute(
             select(
@@ -76,7 +78,7 @@ def get_explorer(
             .select_from(Email)
             .join(latest_ids, latest_ids.c.email_id == Email.id)
             .join(latest, latest.id == latest_ids.c.latest_id)
-            .where(latest.document_type.is_not(None), latest.document_type != "")
+            .where(Email.has_attachments.is_(True), latest.document_type.is_not(None), latest.document_type != "")
             .group_by(latest.document_type)
             .order_by(func.count(Email.id).desc(), latest.document_type.asc())
         ).all()

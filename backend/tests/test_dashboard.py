@@ -33,7 +33,10 @@ def test_dashboard_counts_archive_and_latest_classification(client):
 
     db_generator = app.dependency_overrides[get_db]()
     db = next(db_generator)
-    email = Email(gmail_id="fixture-1", sender_email="billing@example.test", subject="Invoice", is_read=False, is_in_inbox=True)
+    email = Email(
+        gmail_id="fixture-1", sender_email="billing@example.test", subject="Invoice",
+        is_read=False, is_in_inbox=True, has_attachments=True,
+    )
     category = Category(name="Finance", normalized_name="finance", category_type="main")
     email.categories.append(category)
     email.classifications.append(

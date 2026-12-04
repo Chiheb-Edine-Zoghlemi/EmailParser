@@ -1,16 +1,19 @@
-import type { CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeConcepts, KnowledgeSummary } from '../types/dashboard'
+import type { CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
 import type { SettingsStatusResponse } from '../types/settings'
 
 const API_BASE = '/api/v1'
 
 export type SyncRequestOptions = boolean | { fullResync?: boolean; continueSync?: boolean }
-export type FieldReanalysisScope = 'categories' | 'keywords' | 'documents'
-export type KnowledgeConceptSection = keyof KnowledgeConcepts
+export type KnowledgeConceptSection = KnowledgeSectionId
+export type OrganizeMode = 'full' | 'new'
+
+/** The backend refuses state-changing calls without this header (blocks cross-site requests). */
+const CLIENT_HEADER = { 'X-MailPilot-Client': '1' }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: { Accept: 'application/json', ...options.headers },
+    headers: { Accept: 'application/json', ...CLIENT_HEADER, ...options.headers },
   })
 
   if (!response.ok) {
@@ -51,7 +54,6 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ full_reprocess: fullReprocess }),
   }),
-  resyncField: (scope: FieldReanalysisScope) => request<JobStartResponse>(`/ai/resync/${scope}`, { method: 'POST' }),
   searchEmails: (filters: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) => {
     const params = new URLSearchParams()
     Object.entries(filters).forEach(([key, value]) => {
@@ -67,7 +69,17 @@ export const api = {
   archiveCleanup: (proposalId: number) => request<{ proposal_id: number; status: string; succeeded: number; failed: number; message: string }>(`/cleanup/proposals/${proposalId}/archive`, { method: 'POST' }),
   cleanupHistory: (signal?: AbortSignal) => request<{ items: CleanupHistoryItem[] }>('/cleanup/history', { signal }),
   knowledgeSummary: (signal?: AbortSignal) => request<KnowledgeSummary>('/knowledge/summary', { signal }),
-  knowledgeConcepts: (signal?: AbortSignal) => request<KnowledgeConcepts>('/knowledge/concepts', { signal }),
+  knowledgeSection: (section: KnowledgeSectionId, signal?: AbortSignal) => request<KnowledgeSection>(`/knowledge/sections/${section}`, { signal }),
+  organizeKnowledge: (section: KnowledgeSectionId, mode: OrganizeMode) => request<JobStartResponse>(`/knowledge/sections/${section}/organize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode }),
+  }),
+  assignLabel: (section: KnowledgeSectionId, assignment: { label: string; concept_id?: number | null; new_concept_name?: string | null }) => request<{ status: string; concept_id: number | null; affected_emails: number }>(`/knowledge/sections/${section}/labels`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(assignment),
+  }),
   createKnowledgeConcept: (section: KnowledgeConceptSection, concept: { name: string; description?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -79,7 +91,9 @@ export const api = {
     body: JSON.stringify(concept),
   }),
   deleteKnowledgeConcept: (section: KnowledgeConceptSection, id: number) => request<{ status: string; concept_id: number; affected_emails: number }>(`/knowledge/concepts/${section}/${id}`, { method: 'DELETE' }),
-  knowledgeCandidates: (signal?: AbortSignal) => request<KnowledgeCandidate[]>('/knowledge/candidates', { signal }),
+  knowledgeCandidates: (conceptType?: string, signal?: AbortSignal) => request<KnowledgeCandidate[]>(`/knowledge/candidates${conceptType ? `?concept_type=${encodeURIComponent(conceptType)}` : ''}`, { signal }),
+  entities: (signal?: AbortSignal) => request<{ items: EntityItem[] }>('/entities', { signal }),
+  entity: (entityId: number, signal?: AbortSignal) => request<EntityDetail>(`/entities/${entityId}`, { signal }),
   reviewCandidate: (candidateId: number, decision: 'create' | 'merge' | 'reject') => request<{ status: string; decision: string; concept_id: number | null }>(`/knowledge/candidates/${candidateId}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

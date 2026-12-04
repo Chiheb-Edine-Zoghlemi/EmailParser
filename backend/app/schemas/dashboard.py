@@ -95,9 +95,9 @@ class KnowledgeSummaryResponse(BaseModel):
     entity_count: int
     keyword_count: int
     document_type_count: int
-    pending_review_count: int
-    new_discoveries_count: int
-    recent_candidates: list[KnowledgeCandidateResponse]
+    # Raw labels no concept claims yet, across categories, keywords, and document types.
+    unassigned_label_count: int
+    pending_entity_review_count: int
 
 
 class KnowledgeConceptResponse(BaseModel):
@@ -105,6 +105,33 @@ class KnowledgeConceptResponse(BaseModel):
     name: str
     description: str | None = None
     email_count: int = 0
+    user_defined: bool = False
+
+
+class KnowledgeLabelItem(BaseModel):
+    name: str
+    email_count: int
+    # How the label is matched: "user" (assigned by you), "name" (same name as
+    # the concept), or "ai" (placed by AI organization). None when unassigned.
+    assigned_by: str | None = None
+
+
+class KnowledgeConceptDetail(KnowledgeConceptResponse):
+    labels: list[KnowledgeLabelItem] = Field(default_factory=list)
+
+
+class KnowledgeSectionResponse(BaseModel):
+    section: str
+    concepts: list[KnowledgeConceptDetail]
+    discoveries: list[KnowledgeLabelItem]
+    label_count: int
+    assigned_label_count: int
+
+
+class AssignLabelResponse(BaseModel):
+    status: str
+    concept_id: int | None = None
+    affected_emails: int
 
 
 class KnowledgeConceptCreate(BaseModel):
@@ -149,12 +176,46 @@ class EmailDetailResponse(EmailListItem):
     body_html: str = ""
     gmail_labels: list[str] = Field(default_factory=list)
     attachments: list[dict] = Field(default_factory=list)
+    entities: list[dict] = Field(default_factory=list)
+    summary: str | None = None
     reasoning: str | None = None
     recommendation: str | None = None
     confidence: float | None = None
     deadline: datetime | None = None
     extracted_data: dict = Field(default_factory=dict)
     classification_history: list[dict] = Field(default_factory=list)
+
+
+class EntityItem(BaseModel):
+    id: int
+    name: str
+    entity_type: str
+    description: str | None = None
+    email_count: int
+    unread_count: int
+    last_email_at: datetime | None = None
+    aliases: list[str] = Field(default_factory=list)
+
+
+class EntityListResponse(BaseModel):
+    items: list[EntityItem]
+
+
+class EntitySender(BaseModel):
+    email: str
+    name: str | None = None
+    email_count: int
+
+
+class EntityCount(BaseModel):
+    name: str
+    email_count: int
+
+
+class EntityDetailResponse(EntityItem):
+    top_senders: list[EntitySender] = Field(default_factory=list)
+    categories: list[EntityCount] = Field(default_factory=list)
+    document_types: list[EntityCount] = Field(default_factory=list)
 
 
 class EmailSearchResponse(BaseModel):

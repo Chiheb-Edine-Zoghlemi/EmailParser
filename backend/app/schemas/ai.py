@@ -14,6 +14,7 @@ class ExtractedEntity(BaseModel):
 
 class EmailExtraction(BaseModel):
     main_category: str = Field(min_length=1, max_length=80)
+    summary: str | None = Field(default=None, max_length=600)
     document_type: str | None = Field(default=None, max_length=100)
     keywords: list[str] = Field(default_factory=list, max_length=12)
     entities: list[ExtractedEntity] = Field(default_factory=list, max_length=8)
@@ -45,49 +46,26 @@ class EmailExtractionBatch(BaseModel):
     results: list[BatchEmailExtraction] = Field(default_factory=list)
 
 
-class CategoryReanalysis(BaseModel):
-    main_category: str
-    confidence: float = 0.5
+class ProposedGroup(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=300)
 
 
-class KeywordReanalysis(BaseModel):
-    keywords: list[str] = Field(default_factory=list)
-    confidence: float = 0.5
+class GroupProposal(BaseModel):
+    """First organization step: the small target list of concepts."""
+
+    groups: list[ProposedGroup] = Field(default_factory=list)
 
 
-class DocumentTypeReanalysis(BaseModel):
-    document_type: str | None = None
-    confidence: float = 0.5
+class LabelAssignment(BaseModel):
+    label_id: int
+    group: str = Field(min_length=1, max_length=100)
 
 
-class CategoryReanalysisItem(BaseModel):
-    email_id: int
-    main_category: str
-    confidence: float = 0.5
+class LabelAssignmentBatch(BaseModel):
+    """Second organization step: which group each raw label belongs to."""
 
-
-class CategoryReanalysisBatch(BaseModel):
-    results: list[CategoryReanalysisItem] = Field(default_factory=list)
-
-
-class KeywordReanalysisItem(BaseModel):
-    email_id: int
-    keywords: list[str] = Field(default_factory=list, max_length=12)
-    confidence: float = 0.5
-
-
-class KeywordReanalysisBatch(BaseModel):
-    results: list[KeywordReanalysisItem] = Field(default_factory=list)
-
-
-class DocumentTypeReanalysisItem(BaseModel):
-    email_id: int
-    document_type: str | None = None
-    confidence: float = 0.5
-
-
-class DocumentTypeReanalysisBatch(BaseModel):
-    results: list[DocumentTypeReanalysisItem] = Field(default_factory=list)
+    assignments: list[LabelAssignment] = Field(default_factory=list)
 
 
 class ConceptResolution(BaseModel):
@@ -124,3 +102,17 @@ class ReviewCandidateRequest(BaseModel):
 
 class StartClassificationRequest(BaseModel):
     full_reprocess: bool = False
+
+
+class OrganizeRequest(BaseModel):
+    # full: rebuild the whole list into a small set of groups.
+    # new: only place labels that are not assigned yet.
+    mode: Literal["full", "new"] = "full"
+
+
+class AssignLabelRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=220)
+    # Assign to an existing concept, create a new concept with this name, or
+    # leave both empty to unassign the label.
+    concept_id: int | None = None
+    new_concept_name: str | None = Field(default=None, max_length=120)

@@ -1,9 +1,9 @@
 import { Button, Input } from '@material-tailwind/react'
 import { MaterialSelect } from '../components/ui/MaterialSelect'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useLocation, useSearchParams, useOutletContext } from 'react-router-dom'
-import { AlertCircle, ArrowDown, ArrowUp, ChevronLeft, ChevronRight, File, Inbox, LoaderCircle, MailOpen, Paperclip, Search, ShieldCheck, X } from 'lucide-react'
+import { Link, useLocation, useSearchParams, useOutletContext } from 'react-router-dom'
+import { AlertCircle, ArrowDown, ArrowUp, ChevronLeft, ChevronRight, File, ImageOff, Images, Inbox, LoaderCircle, MailOpen, Paperclip, Search, ShieldCheck, UsersRound, X } from 'lucide-react'
 import { api } from '../services/api'
 import type { AppOutletContext } from '../types/appContext'
 import type { EmailListItem } from '../types/dashboard'
@@ -17,8 +17,17 @@ function formatDate(value: string | null) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
 }
 
-function emailHtmlDocument(html: string) {
-  const safetyHead = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data: cid:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri https://mail.google.com"><base href="https://mail.google.com/"><style>html,body{min-height:100%;box-sizing:border-box}body{margin:0;padding:20px;color:#202124;background:#fff;font:14px Arial,sans-serif;line-height:1.55;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>`
+/** Remote images and CSS backgrounds can be tracking pixels; they only load after the user asks. */
+const REMOTE_IMAGE_PATTERN = /<img\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\/|url\(\s*["']?\s*(?:https?:)?\/\/|\bbackground\s*=\s*["']?\s*(?:https?:)?\/\//i
+
+function hasRemoteImages(html: string) {
+  return REMOTE_IMAGE_PATTERN.test(html)
+}
+
+function emailHtmlDocument(html: string, allowRemoteImages = false) {
+  // Inline images are stored as data: URIs, so they always show.
+  const imageSources = allowRemoteImages ? 'https: http: data: cid:' : 'data: cid:'
+  const safetyHead = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imageSources}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri https://mail.google.com"><base href="https://mail.google.com/"><style>html,body{min-height:100%;box-sizing:border-box}body{margin:0;padding:20px;color:#202124;background:#fff;font:14px Arial,sans-serif;line-height:1.55;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>`
   if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (head) => `${head}${safetyHead}`)
   return `<!doctype html><html><head>${safetyHead}</head><body>${html}</body></html>`
 }
@@ -77,6 +86,12 @@ function EmailDetailPanel({ emailId, onClose }: { emailId: number; onClose: () =
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onClose])
+  // Remote images stay blocked until asked for, separately for each email.
+  const [showImages, setShowImages] = useState(false)
+  useEffect(() => setShowImages(false), [emailId])
+  const bodyHtml = detail.data?.body_html ?? ''
+  const remoteImages = useMemo(() => hasRemoteImages(bodyHtml), [bodyHtml])
+  const documentHtml = useMemo(() => emailHtmlDocument(bodyHtml, showImages), [bodyHtml, showImages])
 
   return (
     <div className="email-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
@@ -91,11 +106,17 @@ function EmailDetailPanel({ emailId, onClose }: { emailId: number; onClose: () =
             </div>
             {detail.data.gmail_labels.length > 0 && <div className="email-gmail-labels" aria-label="Gmail labels">{detail.data.gmail_labels.map((label) => <span className="gmail-label" key={label}>{label.replaceAll('_', ' ').toLowerCase()}</span>)}</div>}
             {(detail.data.main_category || detail.data.document_type) && <div className="email-detail-tags">{detail.data.main_category && <span className="email-tag email-tag-category">{detail.data.main_category}</span>}{detail.data.document_type && <span className="email-tag">{detail.data.document_type}</span>}{detail.data.requires_action && <span className="email-tag email-tag-action">Action needed</span>}</div>}
-            {detail.data.reasoning && <div className="email-reasoning"><b>AI summary</b><p>{detail.data.reasoning}</p>{detail.data.recommendation && <small>Suggested next step: {detail.data.recommendation}</small>}</div>}
-            {detail.data.body_html ? <iframe className="email-body-frame" title="Email message content" sandbox="" referrerPolicy="no-referrer" srcDoc={emailHtmlDocument(detail.data.body_html)} /> : <article className="email-body">{detail.data.body_text || 'No message body was stored for this email.'}</article>}
+            {detail.data.entities.length > 0 && <div className="email-detail-tags email-detail-entities" aria-label="Entities in this email"><UsersRound size={13} />{detail.data.entities.map((entity) => <Link key={entity.id} className="email-tag email-tag-entity" to={`/entities?open=${entity.id}`} title={entity.entity_type}>{entity.name}</Link>)}</div>}
+            {(detail.data.summary || detail.data.reasoning) && <div className="email-reasoning"><b>Summary</b><p>{detail.data.summary || detail.data.reasoning}</p>{detail.data.summary && detail.data.reasoning && <small className="email-reasoning-why">Why it was scored this way: {detail.data.reasoning}</small>}{detail.data.recommendation && <small>Suggested next step: {detail.data.recommendation}</small>}</div>}
+            {detail.data.body_html && remoteImages && <div className={`email-image-bar ${showImages ? 'email-image-bar-on' : ''}`} role="status">
+              {showImages ? <Images size={14} /> : <ImageOff size={14} />}
+              <span>{showImages ? 'Remote images are shown. The sender can see that this email was opened.' : 'Remote images are hidden. They can tell the sender you opened this email.'}</span>
+              <Button type="button" className="button button-secondary" onClick={() => setShowImages((value) => !value)}>{showImages ? 'Hide images' : 'Show images'}</Button>
+            </div>}
+            {detail.data.body_html ? <iframe key={showImages ? 'images' : 'no-images'} className="email-body-frame" title="Email message content" sandbox="" referrerPolicy="no-referrer" srcDoc={documentHtml} /> : <article className="email-body">{detail.data.body_text || 'No message body was stored for this email.'}</article>}
             {detail.data.attachments.length > 0 && <section className="email-attachments"><h3><Paperclip size={14} /> Attachments</h3>{detail.data.attachments.map((item, index) => <div key={`${item.filename}-${index}`}><File size={14} /><span>{item.filename || 'Unnamed attachment'}</span><small>{item.mime_type || 'File'}{item.size_bytes ? ` · ${Math.ceil(item.size_bytes / 1024)} KB` : ''}</small></div>)}</section>}
             {detail.data.classification_history.length > 0 && <details className="email-history"><summary>Classification history ({detail.data.classification_history.length})</summary>{detail.data.classification_history.map((item) => <div key={item.id}><b>{item.main_category || 'Unclassified'}</b><time>{formatDate(item.created_at)}</time><span>Importance {item.importance_score} · urgency {item.urgency_score}{item.ai_model ? ` · ${item.ai_model}` : ''}</span></div>)}</details>}
-            <div className="email-detail-privacy"><ShieldCheck size={14} /> Message content stays sandboxed. Email images and sender favicons load from their source, which may receive an image request; opening the email makes no Gmail changes.</div>
+            <div className="email-detail-privacy"><ShieldCheck size={14} /> Message content stays sandboxed and remote images load only when you ask. Sender icons still load from the sender’s website. Opening the email makes no Gmail changes.</div>
           </>
         )}
       </section>
@@ -118,6 +139,12 @@ export function EmailExplorerPage() {
   const [sort, setSort] = useState(params.get('sort') || (priority ? 'importance' : 'newest'))
   const page = Number(params.get('page') || 1)
   const [selectedEmail, setSelectedEmail] = useState<number | null>(() => Number(params.get('open')) || null)
+  const entityId = Number(params.get('entity')) || null
+  const entity = useQuery({
+    queryKey: ['entity', entityId],
+    queryFn: ({ signal }) => api.entity(entityId!, signal),
+    enabled: !demoMode && entityId !== null,
+  })
 
   useEffect(() => {
     setQuery(params.get('q') || '')
@@ -141,6 +168,7 @@ export function EmailExplorerPage() {
     category: params.get('category') || undefined,
     keyword: params.get('keyword') || undefined,
     document_type: params.get('document_type') || undefined,
+    entity: entityId ?? undefined,
     unread: params.has('unread') ? params.get('unread') === 'true' : undefined,
     has_attachments: params.has('has_attachments') ? params.get('has_attachments') === 'true' : undefined,
     min_importance: priority ? 70 : undefined,
@@ -166,7 +194,12 @@ export function EmailExplorerPage() {
     if (unread) next.set('unread', unread)
     if (attachmentFilter) next.set('has_attachments', attachmentFilter)
     if (sort !== (priority ? 'importance' : 'newest')) next.set('sort', sort)
+    if (entityId) next.set('entity', String(entityId))
     setParams(next)
+  }
+
+  function clearEntity() {
+    setParams((old) => { const next = new URLSearchParams(old); next.delete('entity'); next.delete('page'); return next })
   }
 
   return (
@@ -184,6 +217,11 @@ export function EmailExplorerPage() {
           <MaterialSelect value={sort} onValueChange={setSort} ariaLabel="Sort emails" className="email-filter-select" options={[{ value: 'newest', label: 'Newest first' }, { value: 'oldest', label: 'Oldest first' }, { value: 'importance', label: 'Importance' }, { value: 'urgency', label: 'Urgency' }]} />
         </div>
       </form>}
+      {!demoMode && entityId !== null && <div className="email-entity-filter" role="status">
+        <UsersRound size={15} />
+        <span>Emails about <Link to={`/entities?open=${entityId}`}><b>{entity.data?.name ?? (entity.isError ? 'an unknown entity' : '…')}</b></Link>{entity.data && <small> · {entity.data.entity_type}</small>}</span>
+        <Button type="button" className="icon-button" onClick={clearEntity} aria-label="Show emails about any entity"><X size={15} /></Button>
+      </div>}
       {demoMode ? <div className="email-explorer-empty"><Inbox size={24} /><b>Connect a local archive to explore emails</b><span>Demo preview data stays separate from the real email archive.</span></div> : results.isPending ? <div className="email-explorer-state"><LoaderCircle className="spin" size={20} /> Searching local archive...</div> : results.isError ? <div className="email-explorer-empty email-explorer-error"><AlertCircle size={22} /><b>Could not load emails</b><span>{results.error.message}</span></div> : results.data.items.length === 0 ? <div className="email-explorer-empty"><Inbox size={24} /><b>{results.data.total ? 'No messages match these filters' : 'Your local archive is empty'}</b><span>{results.data.total ? 'Adjust the filters or clear your search.' : 'Connect Gmail in Settings and start a sync to populate this archive.'}</span></div> : (
         <section className="email-list" aria-label="Email results">
           <div className="email-list-toolbar"><span>Showing {((page - 1) * PAGE_SIZE) + 1} - {Math.min(page * PAGE_SIZE, results.data.total)} of {results.data.total.toLocaleString()}</span><span>Messages are stored locally</span></div>

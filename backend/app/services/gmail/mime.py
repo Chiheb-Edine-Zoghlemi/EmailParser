@@ -165,9 +165,15 @@ def parse_gmail_message(message: dict[str, Any]) -> ParsedMessage:
     from_name, from_address = (getaddresses([header_values.get("from", "")]) or [("", "")])[0]
     sender_name = _decode_header(from_name) or None
     sender_email = from_address.strip().lower()
-    recipients = [address.strip() for _, address in getaddresses([
-        header_values.get("to", ""), header_values.get("cc", ""), header_values.get("bcc", "")
-    ]) if address.strip()]
+    # Parse each header on its own and skip empty ones: newer Python releases
+    # parse strictly and return nothing at all when any input value is empty.
+    recipients = [
+        address.strip()
+        for header in ("to", "cc", "bcc")
+        if header_values.get(header, "").strip()
+        for _, address in getaddresses([header_values[header]])
+        if address.strip()
+    ]
 
     plain: list[str] = []
     html: list[str] = []

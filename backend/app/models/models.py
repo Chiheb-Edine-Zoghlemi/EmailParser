@@ -121,6 +121,9 @@ class Email(Base, TimestampMixin):
     categories: Mapped[list["Category"]] = relationship(secondary=email_categories, back_populates="emails")
     entities: Mapped[list["Entity"]] = relationship(secondary=email_entities, back_populates="emails")
     keywords: Mapped[list["Keyword"]] = relationship(secondary=email_keywords, back_populates="emails")
+    extracted_labels: Mapped[list["ExtractedLabel"]] = relationship(
+        back_populates="email", cascade="all, delete-orphan"
+    )
 
 
 class Classification(Base, TimestampMixin):
@@ -141,6 +144,7 @@ class Classification(Base, TimestampMixin):
     requires_action: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     requires_reply: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    summary: Mapped[str | None] = mapped_column(Text)
     reasoning: Mapped[str | None] = mapped_column(Text)
     recommendation: Mapped[str | None] = mapped_column(Text)
     ai_model: Mapped[str | None] = mapped_column(String(120))
@@ -160,6 +164,8 @@ class Category(Base, TimestampMixin):
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id", ondelete="SET NULL"), index=True)
     category_type: Mapped[str] = mapped_column(String(24), default="main", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
+    # Created or edited by the user: AI organization keeps it and never renames it.
+    user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     parent: Mapped["Category | None"] = relationship(remote_side="Category.id", back_populates="children")
     children: Mapped[list["Category"]] = relationship(back_populates="parent")
     emails: Mapped[list["Email"]] = relationship(secondary=email_categories, back_populates="categories")
@@ -185,6 +191,7 @@ class Keyword(Base, TimestampMixin):
     normalized_keyword: Mapped[str] = mapped_column(String(120), unique=True, index=True)
     keyword_type: Mapped[str] = mapped_column(String(40), default="topic", nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     emails: Mapped[list["Email"]] = relationship(secondary=email_keywords, back_populates="keywords")
 
 
@@ -195,6 +202,27 @@ class DocumentType(Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(140), unique=True, index=True)
     description: Mapped[str | None] = mapped_column(Text)
+    user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+
+
+class ExtractedLabel(Base, TimestampMixin):
+    """A label exactly as the AI extracted it from one email.
+
+    Only the latest analysis of each email is kept. The Knowledge Center maps
+    these raw labels onto a smaller set of concepts (categories, keywords, and
+    document types) through concept names and aliases.
+    """
+
+    __tablename__ = "extracted_labels"
+    __table_args__ = (Index("ix_extracted_labels_type_name", "label_type", "normalized_name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email_id: Mapped[int] = mapped_column(ForeignKey("emails.id", ondelete="CASCADE"), index=True)
+    # Uses the same values as ConceptAlias.concept_type: main_category, keyword, document_type.
+    label_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    name: Mapped[str] = mapped_column(String(220), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    email: Mapped["Email"] = relationship(back_populates="extracted_labels")
 
 
 class Attachment(Base, TimestampMixin):

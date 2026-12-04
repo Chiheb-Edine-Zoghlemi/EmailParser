@@ -4,9 +4,8 @@
   "private": true,
   "description": "Local-first Gmail intelligence workspace",
   "scripts": {
-    "dev": "node scripts/run.mjs dev",
-    "test": "npm run dev",
+    "frontend": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
-    "prod": "npm run build && node scripts/run.mjs prod"
+    "test": "npm --prefix frontend test"
   }
 }
