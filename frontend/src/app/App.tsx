@@ -1,4 +1,4 @@
-import { Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from '../components/layout/AppShell'
 import { DashboardPage } from '../pages/DashboardPage'
 import { PlaceholderPage } from '../pages/PlaceholderPage'
@@ -8,6 +8,7 @@ import { EmailExplorerPage } from '../pages/EmailExplorerPage'
 import { ArchiveExplorerPage } from '../pages/ArchiveExplorerPage'
 import { CleanupPage } from '../pages/CleanupPage'
 import { EntitiesPage } from '../pages/EntitiesPage'
+import { EntityPage } from '../pages/EntityPage'
 
 export function App() {
   return (
@@ -18,8 +19,10 @@ export function App() {
         <Route path="emails" element={<EmailExplorerPage />} />
         <Route path="categories" element={<ArchiveExplorerPage />} />
         <Route path="keywords" element={<ArchiveExplorerPage />} />
-        <Route path="senders" element={<ArchiveExplorerPage />} />
+        {/* Senders now live under each entity. */}
+        <Route path="senders" element={<Navigate to="/entities" replace />} />
         <Route path="entities" element={<EntitiesPage />} />
+        <Route path="entities/:entityId" element={<EntityPage />} />
         <Route path="documents" element={<ArchiveExplorerPage />} />
         <Route path="cleanup" element={<CleanupPage />} />
         <Route path="knowledge" element={<KnowledgePage />} />

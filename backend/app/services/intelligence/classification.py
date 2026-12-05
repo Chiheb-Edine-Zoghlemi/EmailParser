@@ -1,7 +1,7 @@
 import json
 import logging
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -13,6 +13,7 @@ from app.models import (
     KnowledgeHistory,
     UserRule,
 )
+from app.models.models import email_entities
 from app.schemas.ai import EmailExtraction, EmailExtractionBatch
 from app.services.ai.gemini import GeminiClient
 from app.services.intelligence.email_text import compact_email_text
@@ -159,7 +160,9 @@ class EmailClassifier:
             f"type: {json.dumps(document_types, ensure_ascii=False) if document_types else DOCUMENT_TYPE_GUIDANCE}. Keep "
             "different documents apart (flight ticket vs boarding pass, invoice vs receipt vs payment confirmation, order "
             "confirmation vs delivery confirmation). Use null when the email is not a document.\n"
-            "- entities: the companies, brands, organizations, government bodies, services, or people the email is about.\n"
+            "- entities: the companies, brands, organizations, government bodies, services, or people involved. Always "
+            "include the organization or person who sent the email, with role \"sender\" (use the company, not the "
+            "mailbox, e.g. Amazon for orders@amazon.de). Give everyone else the email is about the role \"mentioned\".\n"
             "- importance_score and urgency_score are separate 0-100 scores. Set requires_reply only when a human response "
             "is expected, and requires_action for a concrete next step.\n"
             "- Only include dates, identifiers, amount, and payment status when explicitly supported. Use null for missing data.\n"
@@ -294,6 +297,11 @@ class EmailClassifier:
         )
         email.ai_processed_hash = email.content_hash
         db.flush()
+        _mark_sender_entities(db, email.id, set(db.scalars(
+            select(email_entities.c.entity_id).where(
+                email_entities.c.email_id == source.id, email_entities.c.is_primary.is_(True)
+            )
+        )))
         return copied
 
     def _persist(
@@ -306,6 +314,7 @@ class EmailClassifier:
         entity_outcomes: list[ResolutionOutcome] | None = None,
     ) -> Classification:
         email.entities.clear()
+        sender_entity_ids: set[int] = set()
         if source == "user_rule":
             # A rule names its concepts explicitly, so make sure they exist and
             # keep them out of AI reorganization.
@@ -314,7 +323,7 @@ class EmailClassifier:
                 self._ensure_rule_concept(db, "document_type", extraction.document_type)
             for keyword in extraction.keywords:
                 self._ensure_rule_concept(db, "keyword", keyword)
-            self._apply_explicit_rule_entities(db, email, extraction)
+            sender_entity_ids = self._apply_explicit_rule_entities(db, email, extraction)
         else:
             by_key = {
                 normalize_concept(item.candidate_name): item
@@ -327,6 +336,8 @@ class EmailClassifier:
                     concept = db.get(Entity, outcome.concept_id)
                     if concept and concept not in email.entities:
                         email.entities.append(concept)
+                    if concept and entity.role == "sender":
+                        sender_entity_ids.add(concept.id)
 
         record_labels(
             db,
@@ -356,6 +367,7 @@ class EmailClassifier:
         db.add(classification)
         email.ai_processed_hash = email.content_hash
         db.flush()
+        _mark_sender_entities(db, email.id, sender_entity_ids)
         return classification
 
     @staticmethod
@@ -375,7 +387,8 @@ class EmailClassifier:
         return concept
 
     @staticmethod
-    def _apply_explicit_rule_entities(db: Session, email: Email, extraction: EmailExtraction) -> None:
+    def _apply_explicit_rule_entities(db: Session, email: Email, extraction: EmailExtraction) -> set[int]:
+        sender_ids: set[int] = set()
         for entity in extraction.entities:
             normalized = normalize_concept(entity.name)
             concept = db.scalar(select(Entity).where(Entity.normalized_name == normalized).limit(1))
@@ -390,6 +403,31 @@ class EmailClassifier:
                 db.flush()
             if concept not in email.entities:
                 email.entities.append(concept)
+            if entity.role == "sender":
+                sender_ids.add(concept.id)
+        return sender_ids
+
+
+def _mark_sender_entities(db: Session, email_id: int, entity_ids: set[int]) -> None:
+    """Flag the entities that sent this email (the rest are only mentioned)."""
+    if entity_ids:
+        db.execute(
+            update(email_entities)
+            .where(email_entities.c.email_id == email_id, email_entities.c.entity_id.in_(entity_ids))
+            .values(is_primary=True)
+        )
+
+
+def _pending_conditions() -> list:
+    """Imported emails never analyzed, or whose content changed since their last analysis."""
+    return [
+        Email.content_hash.is_not(None),
+        (Email.ai_processed_hash.is_(None)) | (Email.ai_processed_hash != Email.content_hash),
+    ]
+
+
+def pending_analysis_count(db: Session) -> int:
+    return int(db.scalar(select(func.count(Email.id)).where(*_pending_conditions())) or 0)
 
 
 def classify_pending_emails(
@@ -402,10 +440,7 @@ def classify_pending_emails(
     classifier = classifier or EmailClassifier()
     with SessionLocal() as db:
         batch_size = get_ai_batch_size(db)
-        conditions = [
-            Email.content_hash.is_not(None),
-            (Email.ai_processed_hash.is_(None)) | (Email.ai_processed_hash != Email.content_hash),
-        ]
+        conditions = _pending_conditions()
         if gmail_ids is not None:
             if not gmail_ids:
                 return
@@ -425,6 +460,8 @@ def classify_pending_emails(
 
     failed = 0
     for offset in range(0, len(email_ids), batch_size):
+        # Finished batches are committed; a paused run resumes with what is still pending.
+        job_runner.check_pause(job_id)
         batch_ids = email_ids[offset:offset + batch_size]
         batch_number = offset // batch_size + 1
         with SessionLocal() as db:

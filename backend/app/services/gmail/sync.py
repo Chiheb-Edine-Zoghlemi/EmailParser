@@ -301,6 +301,8 @@ class GmailSyncService:
                     return
                 if not next_token:
                     break
+                # The next page token is saved, so a paused import continues here.
+                job_runner.check_pause(job_id)
                 page_token = next_token
 
             with SessionLocal() as db:
@@ -432,4 +434,6 @@ class GmailSyncService:
                 return
             if not next_token:
                 break
+            # The next page token is saved, so a paused import continues here.
+            job_runner.check_pause(job_id)
             page_token = next_token

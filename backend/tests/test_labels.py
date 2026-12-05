@@ -285,7 +285,7 @@ def test_entities_list_detail_and_email_filter(client):
 
     detail = client.get(f"/api/v1/entities/{amazon_id}").json()
     assert detail["categories"] == [{"name": "Shopping", "email_count": 2}]
-    assert len(detail["top_senders"]) == 2
+    assert len(detail["senders"]) == 2
 
     emails = client.get("/api/v1/emails", params={"entity": amazon_id}).json()
     assert sorted(item["subject"] for item in emails["items"]) == ["order", "refund"]

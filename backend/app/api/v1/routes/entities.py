@@ -2,16 +2,20 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.database.session import get_db
-from app.models import Classification, ConceptAlias, Email, Entity
-from app.models.models import email_entities
+from app.models import Attachment, Classification, ConceptAlias, Email, Entity, Keyword
+from app.models.models import email_entities, email_keywords
 from app.schemas.dashboard import (
     EntityCount,
     EntityDetailResponse,
+    EntityDocument,
     EntityItem,
     EntityListResponse,
+    EntityRecapResponse,
     EntitySender,
 )
+from app.services.knowledge.entity_recap import generate_entity_recap
 
 router = APIRouter(prefix="/entities", tags=["entities"])
 
@@ -19,7 +23,14 @@ router = APIRouter(prefix="/entities", tags=["entities"])
 def _entity_rows(db: Session, entity_id: int | None = None):
     unread = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
     statement = (
-        select(Entity, func.count(Email.id), unread, func.max(Email.received_at))
+        select(
+            Entity,
+            func.count(Email.id),
+            unread,
+            func.max(Email.received_at),
+            func.count(func.distinct(func.nullif(Email.sender_email, ""))),
+            func.min(Email.received_at),
+        )
         .outerjoin(email_entities, email_entities.c.entity_id == Entity.id)
         .outerjoin(Email, Email.id == email_entities.c.email_id)
         .group_by(Entity.id)
@@ -44,7 +55,7 @@ def _aliases(db: Session, entity_ids: list[int]) -> dict[int, list[str]]:
 
 
 def _item(row, aliases: dict[int, list[str]]) -> EntityItem:
-    entity, email_count, unread_count, last_email_at = row
+    entity, email_count, unread_count, last_email_at, sender_count, _first = row
     return EntityItem(
         id=entity.id,
         name=entity.name,
@@ -54,7 +65,27 @@ def _item(row, aliases: dict[int, list[str]]) -> EntityItem:
         unread_count=unread_count,
         last_email_at=last_email_at,
         aliases=aliases.get(entity.id, []),
+        sender_count=sender_count,
     )
+
+
+def _recap(entity: Entity, email_count: int) -> EntityRecapResponse | None:
+    if not entity.recap:
+        return None
+    return EntityRecapResponse(
+        summary=entity.recap,
+        reasons=entity.recap_reasons or [],
+        generated_at=entity.recap_generated_at,
+        email_count=entity.recap_email_count or 0,
+        stale=(entity.recap_email_count or 0) != email_count,
+    )
+
+
+def _get_entity(db: Session, entity_id: int) -> Entity:
+    entity = db.get(Entity, entity_id)
+    if entity is None:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    return entity
 
 
 @router.get("", response_model=EntityListResponse, summary="List the companies, people, and organizations found in emails")
@@ -64,20 +95,22 @@ def list_entities(db: Session = Depends(get_db)) -> EntityListResponse:
     return EntityListResponse(items=[_item(row, aliases) for row in rows])
 
 
-@router.get("/{entity_id}", response_model=EntityDetailResponse, summary="Read one entity with its main senders and topics")
+@router.get("/{entity_id}", response_model=EntityDetailResponse, summary="Read one entity: senders, categories, documents, keywords, and recap")
 def get_entity(entity_id: int, db: Session = Depends(get_db)) -> EntityDetailResponse:
     rows = _entity_rows(db, entity_id)
     if not rows:
         raise HTTPException(status_code=404, detail="Entity not found")
+    entity = rows[0][0]
     item = _item(rows[0], _aliases(db, [entity_id]))
-
     linked = select(email_entities.c.email_id).where(email_entities.c.entity_id == entity_id)
+
+    sends_as = func.max(case((email_entities.c.is_primary.is_(True), 1), else_=0))
     senders = db.execute(
-        select(Email.sender_email, func.max(Email.sender_name), func.count(Email.id))
-        .where(Email.id.in_(linked), Email.sender_email != "")
+        select(Email.sender_email, func.max(Email.sender_name), func.count(Email.id), func.max(Email.received_at), sends_as)
+        .join(email_entities, (email_entities.c.email_id == Email.id) & (email_entities.c.entity_id == entity_id))
+        .where(Email.sender_email != "")
         .group_by(Email.sender_email)
-        .order_by(func.count(Email.id).desc())
-        .limit(5)
+        .order_by(sends_as.desc(), func.count(Email.id).desc())
     ).all()
 
     latest_ids = (
@@ -86,19 +119,79 @@ def get_entity(entity_id: int, db: Session = Depends(get_db)) -> EntityDetailRes
         .group_by(Classification.email_id)
     )
 
-    def breakdown(column) -> list[EntityCount]:
-        rows = db.execute(
+    def breakdown(column, *conditions) -> list[EntityCount]:
+        counted = db.execute(
             select(column, func.count())
-            .where(Classification.id.in_(latest_ids), column.is_not(None), column != "")
+            .select_from(Classification)
+            .join(Email, Email.id == Classification.email_id)
+            .where(Classification.id.in_(latest_ids), column.is_not(None), column != "", *conditions)
             .group_by(column)
-            .order_by(func.count().desc())
-            .limit(6)
+            .order_by(func.count().desc(), column)
         ).all()
-        return [EntityCount(name=name, email_count=count) for name, count in rows]
+        return [EntityCount(name=name, email_count=count) for name, count in counted]
+
+    document_rows = db.execute(
+        select(Email.id, Email.subject, Classification.document_type, Email.received_at)
+        .join(Classification, Classification.email_id == Email.id)
+        .where(
+            Classification.id.in_(latest_ids),
+            Email.has_attachments.is_(True),
+            Classification.document_type.is_not(None),
+            Classification.document_type != "",
+        )
+        .order_by(Email.received_at.desc().nullslast())
+        .limit(100)
+    ).all()
+    filenames: dict[int, list[str]] = {}
+    if document_rows:
+        for email_id, filename in db.execute(
+            select(Attachment.email_id, Attachment.filename)
+            .where(Attachment.email_id.in_([row[0] for row in document_rows]))
+            .order_by(Attachment.id)
+        ):
+            filenames.setdefault(email_id, []).append(filename or "Unnamed attachment")
+
+    keywords = db.execute(
+        select(Keyword.keyword, func.count(email_keywords.c.email_id))
+        .join(email_keywords, email_keywords.c.keyword_id == Keyword.id)
+        .where(email_keywords.c.email_id.in_(linked))
+        .group_by(Keyword.id, Keyword.keyword)
+        .order_by(func.count(email_keywords.c.email_id).desc(), Keyword.keyword)
+        .limit(80)
+    ).all()
 
     return EntityDetailResponse(
         **item.model_dump(),
-        top_senders=[EntitySender(email=email, name=name, email_count=count) for email, name, count in senders],
+        first_email_at=rows[0][5],
+        senders=[
+            EntitySender(email=email, name=name, email_count=count, last_email_at=last, sends_as_entity=bool(flag))
+            for email, name, count, last, flag in senders
+        ],
         categories=breakdown(Classification.main_category),
-        document_types=breakdown(Classification.document_type),
+        document_types=breakdown(Classification.document_type, Email.has_attachments.is_(True)),
+        documents=[
+            EntityDocument(
+                email_id=email_id, subject=subject or "(no subject)", document_type=document_type,
+                received_at=received_at, attachments=filenames.get(email_id, []),
+            )
+            for email_id, subject, document_type, received_at in document_rows
+        ],
+        keywords=[EntityCount(name=name, email_count=count) for name, count in keywords],
+        recap=_recap(entity, item.email_count),
     )
+
+
+@router.post("/{entity_id}/recap", response_model=EntityRecapResponse, summary="Write or refresh the AI recap of why you get these emails")
+def refresh_recap(entity_id: int, db: Session = Depends(get_db)) -> EntityRecapResponse:
+    settings = get_settings()
+    if not settings.gemini_api_key or not settings.gemini_model:
+        raise HTTPException(status_code=409, detail="Configure GEMINI_API_KEY and GEMINI_MODEL in the backend environment first.")
+    entity = _get_entity(db, entity_id)
+    try:
+        generate_entity_recap(db, entity)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini could not write the recap: {str(exc)[:200]}") from exc
+    db.commit()
+    return _recap(entity, entity.recap_email_count or 0)

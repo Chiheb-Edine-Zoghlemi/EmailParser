@@ -27,7 +27,7 @@ describe('application shell', () => {
       </QueryClientProvider>,
     )
     expect(screen.getByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: 'Color theme' })).toBeInTheDocument()
+    expect(screen.getByRole('radiogroup', { name: 'Color theme' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Overview/ })).toBeInTheDocument()
   })
 })

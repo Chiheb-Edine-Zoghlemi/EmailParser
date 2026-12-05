@@ -195,6 +195,8 @@ class EntityItem(BaseModel):
     unread_count: int
     last_email_at: datetime | None = None
     aliases: list[str] = Field(default_factory=list)
+    # Distinct sender addresses of this entity's emails.
+    sender_count: int = 0
 
 
 class EntityListResponse(BaseModel):
@@ -205,6 +207,9 @@ class EntitySender(BaseModel):
     email: str
     name: str | None = None
     email_count: int
+    last_email_at: datetime | None = None
+    # True when the AI marked this entity as the sender of these emails, not just mentioned.
+    sends_as_entity: bool = False
 
 
 class EntityCount(BaseModel):
@@ -212,10 +217,31 @@ class EntityCount(BaseModel):
     email_count: int
 
 
+class EntityDocument(BaseModel):
+    email_id: int
+    subject: str
+    document_type: str
+    received_at: datetime | None = None
+    attachments: list[str] = Field(default_factory=list)
+
+
+class EntityRecapResponse(BaseModel):
+    summary: str
+    reasons: list[dict] = Field(default_factory=list)
+    generated_at: datetime | None = None
+    email_count: int = 0
+    # New emails arrived since the recap was written.
+    stale: bool = False
+
+
 class EntityDetailResponse(EntityItem):
-    top_senders: list[EntitySender] = Field(default_factory=list)
+    first_email_at: datetime | None = None
+    senders: list[EntitySender] = Field(default_factory=list)
     categories: list[EntityCount] = Field(default_factory=list)
     document_types: list[EntityCount] = Field(default_factory=list)
+    documents: list[EntityDocument] = Field(default_factory=list)
+    keywords: list[EntityCount] = Field(default_factory=list)
+    recap: EntityRecapResponse | None = None
 
 
 class EmailSearchResponse(BaseModel):

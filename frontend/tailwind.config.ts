@@ -10,18 +10,19 @@ export default {
   ],
   theme: { extend: {} },
   plugins: [
+    // Keep in sync with the tokens in src/styles/globals.css and DESIGN.md.
     mtConfig({
-      radius: '0.75rem',
+      radius: '0.5rem',
       fonts: { sans: 'Inter' },
       colors: {
-        background: '#f5f6f8',
-        foreground: '#202333',
-        primary: { default: '#7465dd', dark: '#5e50ca', light: '#9286e8', foreground: '#ffffff' },
+        background: '#f6f6f7',
+        foreground: '#18181b',
+        primary: { default: '#18181b', dark: '#09090b', light: '#3f3f46', foreground: '#ffffff' },
       },
       darkColors: {
-        background: '#171821',
-        foreground: '#eff0f7',
-        primary: { default: '#a096ff', dark: '#8c80f0', light: '#b6afff', foreground: '#171821' },
+        background: '#0b0b0c',
+        foreground: '#ededee',
+        primary: { default: '#ededee', dark: '#ffffff', light: '#c7c7cc', foreground: '#0b0b0c' },
       },
     }),
   ],

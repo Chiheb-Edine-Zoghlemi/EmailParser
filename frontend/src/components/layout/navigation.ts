@@ -1,16 +1,14 @@
 import {
   Archive,
-  BarChart3,
-  BriefcaseBusiness,
   Building2,
   FileText,
   Inbox,
+  LayoutDashboard,
   Lightbulb,
   Settings2,
   Shapes,
   Sparkles,
   Tag,
-  UsersRound,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -18,26 +16,38 @@ export interface NavigationItem {
   label: string
   to: string
   icon: LucideIcon
-  countKey?: 'priority' | 'unread' | 'cleanup' | 'unclassified' | 'knowledge'
-  extraCountKey?: 'action' | 'unclassified'
+  countKey?: 'priority' | 'unread' | 'cleanup' | 'knowledge'
 }
 
-export const navigationItems: NavigationItem[] = [
-  { label: 'Overview', to: '/', icon: BarChart3 },
-  { label: 'Priority Inbox', to: '/priority', icon: Inbox, countKey: 'priority', extraCountKey: 'action' },
-  { label: 'All Emails', to: '/emails', icon: Archive, countKey: 'unread', extraCountKey: 'unclassified' },
-  { label: 'Categories & Explorer', to: '/categories', icon: Shapes },
-  { label: 'Keywords', to: '/keywords', icon: Tag },
-  { label: 'Companies & Senders', to: '/senders', icon: Building2 },
-  { label: 'Entities', to: '/entities', icon: UsersRound },
-  { label: 'Documents', to: '/documents', icon: FileText },
-  { label: 'Cleanup Center', to: '/cleanup', icon: Sparkles, countKey: 'cleanup' },
-  { label: 'Knowledge Center', to: '/knowledge', icon: Lightbulb, countKey: 'knowledge' },
-  { label: 'Settings', to: '/settings', icon: Settings2 },
+export interface NavigationGroup {
+  label: string
+  items: NavigationItem[]
+}
+
+export const navigationGroups: NavigationGroup[] = [
+  {
+    label: 'Mail',
+    items: [
+      { label: 'Overview', to: '/', icon: LayoutDashboard },
+      { label: 'Priority inbox', to: '/priority', icon: Inbox, countKey: 'priority' },
+      { label: 'All emails', to: '/emails', icon: Archive, countKey: 'unread' },
+    ],
+  },
+  {
+    label: 'Browse',
+    items: [
+      { label: 'Categories', to: '/categories', icon: Shapes },
+      { label: 'Keywords', to: '/keywords', icon: Tag },
+      { label: 'Entities', to: '/entities', icon: Building2 },
+      { label: 'Documents', to: '/documents', icon: FileText },
+    ],
+  },
+  {
+    label: 'Manage',
+    items: [
+      { label: 'Cleanup', to: '/cleanup', icon: Sparkles, countKey: 'cleanup' },
+      { label: 'Knowledge center', to: '/knowledge', icon: Lightbulb, countKey: 'knowledge' },
+      { label: 'Settings', to: '/settings', icon: Settings2 },
+    ],
+  },
 ]
-
-export const footerNavigation: NavigationItem = {
-  label: 'Workspaces',
-  to: '/settings',
-  icon: BriefcaseBusiness,
-}

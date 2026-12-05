@@ -1,4 +1,4 @@
-import type { CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
+import type { CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
 import type { SettingsStatusResponse } from '../types/settings'
 
 const API_BASE = '/api/v1'
@@ -94,6 +94,8 @@ export const api = {
   knowledgeCandidates: (conceptType?: string, signal?: AbortSignal) => request<KnowledgeCandidate[]>(`/knowledge/candidates${conceptType ? `?concept_type=${encodeURIComponent(conceptType)}` : ''}`, { signal }),
   entities: (signal?: AbortSignal) => request<{ items: EntityItem[] }>('/entities', { signal }),
   entity: (entityId: number, signal?: AbortSignal) => request<EntityDetail>(`/entities/${entityId}`, { signal }),
+  refreshEntityRecap: (entityId: number) => request<EntityRecap>(`/entities/${entityId}/recap`, { method: 'POST' }),
+  pauseJob: (jobId: number) => request<JobSummary>(`/jobs/${jobId}/pause`, { method: 'POST' }),
   reviewCandidate: (candidateId: number, decision: 'create' | 'merge' | 'reject') => request<{ status: string; decision: string; concept_id: number | null }>(`/knowledge/candidates/${candidateId}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

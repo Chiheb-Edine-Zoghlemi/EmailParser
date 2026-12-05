@@ -8,8 +8,25 @@ from pydantic import BaseModel, ConfigDict, Field
 class ExtractedEntity(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     entity_type: Literal["company", "brand", "government", "person", "organization", "service", "other"] = "company"
+    # "sender": the organization or person the email comes from; "mentioned": anyone else it is about.
+    role: Literal["sender", "mentioned"] = "mentioned"
     description: str | None = Field(default=None, max_length=500)
     confidence: float = Field(ge=0, le=1)
+
+
+class EntityRelationshipReason(BaseModel):
+    kind: Literal[
+        "purchase", "subscription", "account", "billing", "delivery", "travel", "newsletter",
+        "marketing", "support", "security", "work", "personal", "other",
+    ]
+    detail: str = Field(min_length=1, max_length=200)
+
+
+class EntityRecap(BaseModel):
+    """Why the user receives email from or about one entity."""
+
+    summary: str = Field(min_length=1, max_length=900)
+    reasons: list[EntityRelationshipReason] = Field(default_factory=list, max_length=6)
 
 
 class EmailExtraction(BaseModel):

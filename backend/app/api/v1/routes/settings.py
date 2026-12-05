@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.database.session import get_db
-from app.models import AppSetting, Email, SyncState
+from app.models import AppSetting, SyncState
 from app.schemas.settings import AISettingsUpdate, SettingsStatusResponse
+from app.services.intelligence.classification import pending_analysis_count
 from app.services.jobs import job_runner
 from app.services.runtime_settings import get_ai_batch_size
 
@@ -16,12 +16,7 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 def settings_status(db: Session = Depends(get_db)) -> SettingsStatusResponse:
     job_runner.reconcile_orphaned_jobs(db)
     settings = get_settings()
-    pending_analysis = int(db.scalar(
-        select(func.count(Email.id)).where(
-            Email.content_hash.is_not(None),
-            or_(Email.ai_processed_hash.is_(None), Email.ai_processed_hash != Email.content_hash),
-        )
-    ) or 0)
+    pending_analysis = pending_analysis_count(db)
     sync_state = db.get(SyncState, 1)
     resume_available = bool(
         sync_state

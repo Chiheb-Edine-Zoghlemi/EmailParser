@@ -22,11 +22,11 @@ AI/knowledge workflow are implemented:
   metadata, deduplication, and resumable progress.
 - Incremental sync through Gmail History API, including fallback to a full sync
   when Gmail history has expired, with each History API page checkpoint saved.
-- Settings controls for incremental sync, full refresh, and continuing saved
-  sync work after an interruption.
-- When Gemini is configured, each committed Gmail batch is analyzed before the
-  next batch continues. Analysis progress is saved per email, and Settings can
-  continue pending work or start a confirmed full reanalysis.
+- Import and analysis are separate steps in Settings. **Email import** only
+  copies emails from Gmail; **Email analysis** reads imported emails with
+  Gemini. Both can be paused: they stop after the current page or batch, and
+  Continue resumes from the saved position. Full refresh and Reanalyze all are
+  available too.
 - Configurable Gemini structured extraction and validated Pydantic responses.
   Each email gets a category, a short summary, general keywords, a document
   type, entities, and importance and urgency scores.
@@ -42,8 +42,13 @@ AI/knowledge workflow are implemented:
   collapsible **New discoveries** (unassigned labels) and concept lists that you
   can add to, rename, remove, and reassign labels in.
 - Entities (companies, brands, people, services, organizations) are matched
-  against known entities and can be browsed on the Entities page, with their
-  main senders, categories, documents, and emails.
+  against known entities. The AI marks which entity sent each email and which
+  are only mentioned. The Entities page replaces the former Companies & Senders
+  page: each entity has its own page with its sender addresses, its emails
+  (filterable, most important first), categories, documents with attachments,
+  and keywords, plus an AI recap of why you receive these emails (a purchase, a
+  subscription, an account, and so on). The recap is written the first time
+  the entity is opened and can be refreshed when new emails arrive.
 - Explicit user rules run before Gemini and override its predictions.
 - Analysis can also be started separately when wanted; email content is sent to
   Gemini only when Gemini configuration is present.
@@ -56,7 +61,7 @@ AI/knowledge workflow are implemented:
 - Priority inbox filtered by the independent importance score, plus email detail
   with stored body, attachment metadata, AI reasoning, extracted fields, and
   classification history.
-- Category, keyword, sender, and document explorers with message and unread
+- Category, keyword, and document explorers with message and unread
   counts, linked to the matching local email filters. The Documents page lists
   only emails with attachments, grouped by document type (invoice, receipt,
   flight ticket, bank statement, contract, and so on).
@@ -171,8 +176,9 @@ frontend-only and is never written to SQLite.
 | `GET` | `/api/v1/emails/{id}` | Read local message body, attachment metadata, extraction, and classification history |
 | `GET` | `/api/v1/gmail/status` | Read local Gmail connection status |
 | `POST` | `/api/v1/gmail/connect` | Start local Desktop OAuth |
-| `POST` | `/api/v1/gmail/sync` | Start incremental or full sync (`{"full_resync": true}` for full) |
+| `POST` | `/api/v1/gmail/sync` | Start an import: new changes, `{"continue_sync": true}` to resume, or `{"full_resync": true}` to rebuild |
 | `GET` | `/api/v1/jobs/{job_id}` | Poll background job progress |
+| `POST` | `/api/v1/jobs/{job_id}/pause` | Pause a running import or analysis after its current batch |
 | `GET` | `/api/v1/settings/status` | Read non-secret configuration status |
 | `POST` | `/api/v1/ai/classify` | Start classification of unprocessed local messages |
 | `GET` | `/api/v1/knowledge/summary` | Count concepts, entities, and unassigned labels |
@@ -182,8 +188,9 @@ frontend-only and is never written to SQLite.
 | `POST`, `PATCH`, `DELETE` | `/api/v1/knowledge/concepts/{section}[/{id}]` | Add, rename, or remove a concept |
 | `GET` | `/api/v1/knowledge/candidates?concept_type=entity` | List entities awaiting review |
 | `POST` | `/api/v1/knowledge/candidates/{id}/review` | Create, merge, or reject a candidate |
-| `GET` | `/api/v1/entities` | List entities with email counts and aliases |
-| `GET` | `/api/v1/entities/{id}` | Read one entity with its main senders, categories, and document types |
+| `GET` | `/api/v1/entities` | List entities with email, sender, and unread counts and aliases |
+| `GET` | `/api/v1/entities/{id}` | Read one entity: senders, categories, documents, keywords, and recap (its emails come from `/api/v1/emails?entity={id}`) |
+| `POST` | `/api/v1/entities/{id}/recap` | Write or refresh the AI recap of why you receive these emails |
 | `POST` | `/api/v1/emails/{id}/feedback` | Save a user correction |
 
 The frontend API client is in `frontend/src/services/api.ts`. SQLite is only
@@ -215,19 +222,38 @@ are represented as metadata only; attachment downloading is not implemented.
 Backend tests cover dashboard and email search/detail responses, Gmail MIME
 parsing, mocked sync behavior, entity alias resolution, user-rule precedence,
 raw label storage and mapping, AI organization (with a scripted Gemini), the
-Knowledge Center and Entities APIs, the Documents explorer, and the API's host
-and header checks.
+Knowledge Center and Entities APIs, entity sender roles and recaps, pausing and
+resuming import and analysis, the Documents explorer, and the API's host and
+header checks.
 
 ```powershell
 python -m pytest
 npm.cmd test
 ```
 
+## Online demo (Vercel)
+
+`vercel.json` deploys **only the frontend, in demo mode** (`npm run
+build:demo`, which reads `.env.demo`). It shows labeled sample data, and pages
+that need a local archive show their empty states. Import the repository in
+Vercel and keep the default settings; `vercel.json` sets the install command,
+build command, output folder, and single-page-app routing.
+
+Do not deploy the backend publicly. It holds your whole mailbox, has no user
+accounts, and its Gmail sign-in only works on your own computer.
+`.vercelignore` keeps the local database, OAuth credentials, and `.env` out of
+CLI uploads.
+
 ## Remaining phases
 
 1. Phase 4 refinement: richer entity profiles and natural-language search.
 2. Phase 5 refinement: bulk review, more candidate groups, additional Gmail
    label/read-state actions, and broader audit-history tools.
+
+Ideas for more email metadata (email kind, action items, money and
+subscriptions, important dates, deliveries, travel, sensitive content, and
+header-based signals) and the features they would enable are collected in
+[docs/FUTURE_FEATURES.md](docs/FUTURE_FEATURES.md).
 
 Gmail access remains read-only by default. Set `ENABLE_GMAIL_MODIFICATIONS=true`
 and reconnect to grant `gmail.modify`; the implemented archive action still

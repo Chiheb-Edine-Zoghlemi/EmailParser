@@ -22,9 +22,9 @@ def _latest_classifications():
     return latest_ids, latest
 
 
-@router.get("/{kind}", response_model=ExplorerResponse, summary="Summarize archive categories, keywords, senders, or documents")
+@router.get("/{kind}", response_model=ExplorerResponse, summary="Summarize archive categories, keywords, or documents")
 def get_explorer(
-    kind: Literal["categories", "keywords", "senders", "documents"],
+    kind: Literal["categories", "keywords", "documents"],
     db: Session = Depends(get_db),
 ) -> ExplorerResponse:
     unread_count = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
@@ -54,17 +54,6 @@ def get_explorer(
             .join(Email, Email.id == email_keywords.c.email_id)
             .group_by(Keyword.id, Keyword.keyword)
             .order_by(func.count(Email.id).desc(), Keyword.keyword.asc())
-        ).all()
-    elif kind == "senders":
-        display_name = func.coalesce(func.nullif(func.max(Email.sender_name), ""), Email.sender_email)
-        rows = db.execute(
-            select(
-                Email.sender_email.label("key"), display_name.label("name"),
-                func.count(Email.id).label("total_emails"), unread_count.label("unread_emails"),
-            )
-            .where(Email.sender_email.is_not(None), Email.sender_email != "")
-            .group_by(Email.sender_email)
-            .order_by(func.count(Email.id).desc(), Email.sender_email.asc())
         ).all()
     else:
         # Documents: emails that carry attachments, grouped by what kind of

@@ -34,7 +34,7 @@ export function CleanupPage() {
   return (
     <div className="email-explorer cleanup-page">
       <div className="email-explorer-heading">
-        <div><span className="eyebrow"><span className="eyebrow-mark" /> REVIEW BEFORE ACTION</span><h1>Cleanup Center</h1><p>Recommendations are generated from the local archive. Gmail stays unchanged until you approve an archive group.</p></div>
+        <div><h1>Cleanup Center</h1><p>Recommendations are generated from the local archive. Gmail stays unchanged until you approve an archive group.</p></div>
         <Button className="button button-primary" onClick={() => scan.mutate()} disabled={demoMode || scan.isPending}><RefreshCw className={scan.isPending ? 'spin' : ''} size={15} />{scan.isPending ? 'Scanning…' : 'Scan for recommendations'}</Button>
       </div>
       {!demoMode && <div className="cleanup-safety-banner"><ShieldCheck size={17} /><span><b>Protected by default.</b> Only classified, read Promotions messages older than 30 days are suggested. High importance and personal, professional, financial, legal, government, insurance, health, and travel categories are excluded. Suggestions use your last sync; sync first for fresh labels and read state. Nothing is permanently deleted.</span></div>}

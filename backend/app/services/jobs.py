@@ -18,11 +18,30 @@ class JobAlreadyRunning(RuntimeError):
     pass
 
 
+class JobPaused(Exception):
+    """Raised inside a job at a safe point after the user asked it to pause."""
+
+
 class JobRunner:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mailpilot-job")
         self._lock = Lock()
         self._handlers: dict[int, JobHandler] = {}
+        self._pause_requests: set[int] = set()
+
+    def request_pause(self, job_id: int) -> bool:
+        """Ask a running job to stop after its current batch. False if it is not running."""
+        with self._lock:
+            if job_id not in self._handlers:
+                return False
+            self._pause_requests.add(job_id)
+        self.set_progress(job_id, message="Pausing after the current batch…")
+        return True
+
+    def check_pause(self, job_id: int) -> None:
+        """Call between batches, after progress is saved. Raises JobPaused when asked to pause."""
+        if job_id in self._pause_requests:
+            raise JobPaused()
 
     def reconcile_orphaned_jobs(self, db: Session) -> int:
         """Fail persisted jobs that no longer have a worker in this process."""
@@ -68,6 +87,14 @@ class JobRunner:
             db.commit()
         try:
             handler(job_id)
+        except JobPaused:
+            with SessionLocal() as db:
+                job = db.get(ProcessingJob, job_id)
+                if job:
+                    job.status = "paused"
+                    job.message = "Paused. Continue to resume from where it stopped."
+                    job.finished_at = datetime.now(UTC)
+                    db.commit()
         except Exception as exc:
             logger.exception("Background job %s failed", job_id)
             with SessionLocal() as db:
@@ -88,6 +115,7 @@ class JobRunner:
         finally:
             with self._lock:
                 self._handlers.pop(job_id, None)
+                self._pause_requests.discard(job_id)
 
     def set_progress(
         self,

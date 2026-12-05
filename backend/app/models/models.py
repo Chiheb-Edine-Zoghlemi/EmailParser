@@ -179,6 +179,11 @@ class Entity(Base, TimestampMixin):
     normalized_name: Mapped[str] = mapped_column(String(220), unique=True, index=True)
     entity_type: Mapped[str] = mapped_column(String(40), default="company", nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    # AI recap of why the user gets these emails, saved until new emails arrive.
+    recap: Mapped[str | None] = mapped_column(Text)
+    recap_reasons: Mapped[list[dict] | None] = mapped_column(JSON)
+    recap_email_count: Mapped[int | None] = mapped_column(Integer)
+    recap_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     emails: Mapped[list["Email"]] = relationship(secondary=email_entities, back_populates="entities")
     senders: Mapped[list["Sender"]] = relationship(back_populates="entity")
 

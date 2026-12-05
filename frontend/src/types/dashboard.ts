@@ -26,7 +26,7 @@ export interface ExplorerItem {
 }
 
 export interface ExplorerResponse {
-  kind: 'categories' | 'keywords' | 'senders' | 'documents'
+  kind: 'categories' | 'keywords' | 'documents'
   items: ExplorerItem[]
 }
 
@@ -153,12 +153,35 @@ export interface EntityItem {
   unread_count: number
   last_email_at: string | null
   aliases: string[]
+  sender_count: number
+}
+
+export interface NamedCount {
+  name: string
+  email_count: number
+}
+
+export type RelationshipKind =
+  | 'purchase' | 'subscription' | 'account' | 'billing' | 'delivery' | 'travel' | 'newsletter'
+  | 'marketing' | 'support' | 'security' | 'work' | 'personal' | 'other'
+
+export interface EntityRecap {
+  summary: string
+  reasons: { kind: RelationshipKind; detail: string }[]
+  generated_at: string | null
+  email_count: number
+  /** New emails arrived since the recap was written. */
+  stale: boolean
 }
 
 export interface EntityDetail extends EntityItem {
-  top_senders: { email: string; name: string | null; email_count: number }[]
-  categories: { name: string; email_count: number }[]
-  document_types: { name: string; email_count: number }[]
+  first_email_at: string | null
+  senders: { email: string; name: string | null; email_count: number; last_email_at: string | null; sends_as_entity: boolean }[]
+  categories: NamedCount[]
+  document_types: NamedCount[]
+  documents: { email_id: number; subject: string; document_type: string; received_at: string | null; attachments: string[] }[]
+  keywords: NamedCount[]
+  recap: EntityRecap | null
 }
 
 export interface EmailListItem {

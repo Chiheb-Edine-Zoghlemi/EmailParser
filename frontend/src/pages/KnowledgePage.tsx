@@ -62,7 +62,7 @@ function Collapsible({ id, icon, title, description, count, open, onToggle, acti
 
 export function KnowledgePage() {
   const queryClient = useQueryClient()
-  const { dashboard } = useOutletContext<AppOutletContext>()
+  const { dashboard, demoMode } = useOutletContext<AppOutletContext>()
   const [params, setParams] = useSearchParams()
   const activeId = (sections.find((item) => item.id === params.get('tab'))?.id ?? 'categories') as KnowledgeSectionId
   const section = sections.find((item) => item.id === activeId)!
@@ -78,9 +78,9 @@ export function KnowledgePage() {
   const [description, setDescription] = useState('')
   const [notice, setNotice] = useState('')
 
-  const summary = useQuery({ queryKey: ['knowledge-summary'], queryFn: ({ signal }) => api.knowledgeSummary(signal) })
-  const sectionData = useQuery({ queryKey: ['knowledge-section', activeId], queryFn: ({ signal }) => api.knowledgeSection(activeId, signal) })
-  const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal) })
+  const summary = useQuery({ queryKey: ['knowledge-summary'], queryFn: ({ signal }) => api.knowledgeSummary(signal), enabled: !demoMode })
+  const sectionData = useQuery({ queryKey: ['knowledge-section', activeId], queryFn: ({ signal }) => api.knowledgeSection(activeId, signal), enabled: !demoMode })
+  const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal), enabled: !demoMode })
 
   const job = dashboard.data?.latest_job
   const jobRunning = ['queued', 'running'].includes(job?.status ?? '')
@@ -188,7 +188,7 @@ export function KnowledgePage() {
 
   const totals = summary.data
   const counts = [
-    { label: 'Categories', value: totals?.category_count, icon: Layers3, tone: 'knowledge-purple', to: undefined },
+    { label: 'Categories', value: totals?.category_count, icon: Layers3, tone: 'knowledge-neutral', to: undefined },
     { label: 'Keywords', value: totals?.keyword_count, icon: Tags, tone: 'knowledge-green', to: undefined },
     { label: 'Document types', value: totals?.document_type_count, icon: FileType2, tone: 'knowledge-amber', to: undefined },
     { label: 'Entities', value: totals?.entity_count, icon: Users, tone: 'knowledge-blue', to: '/entities' },
@@ -201,13 +201,14 @@ export function KnowledgePage() {
     <div className="knowledge-page">
       <div className="knowledge-heading">
         <div>
-          <span className="eyebrow"><span className="eyebrow-mark" /> A PERSONAL, GROWING TAXONOMY</span>
+          
           <Typography as="h1" type="h1" className="knowledge-title">Knowledge center</Typography>
           <p>The AI extracts a category, keywords, and a document type from every email. Here they are grouped into short lists you control.</p>
         </div>
         <span className="knowledge-review-badge"><Lightbulb size={15} /><b>{(totals?.unassigned_label_count ?? 0).toLocaleString()}</b><span>labels to review</span></span>
       </div>
 
+      {demoMode && <div className="settings-demo-note">Demo preview: the Knowledge center needs a local archive, so its lists are empty here.</div>}
       {summary.isError && <div className="inline-error" role="alert">Could not load knowledge statistics. Check that the API is running.</div>}
 
       <section className="knowledge-count-grid" aria-label="Knowledge base counts">
@@ -258,7 +259,7 @@ export function KnowledgePage() {
           onToggle={() => setDiscoveriesOpen((open) => !open)}
           actions={discoveries.length > 0 && <Button type="button" variant="outline" color="secondary" size="sm" onClick={() => organize.mutate('new')} disabled={!geminiReady || jobRunning || organize.isPending} title={geminiReady ? `Place every new label into the existing ${section.plural}` : 'Set GEMINI_API_KEY and GEMINI_MODEL to use AI'}><Wand size={13} /> Place with AI</Button>}
         >
-          {sectionData.isPending ? (
+          {sectionData.isPending && !demoMode ? (
             <div className="knowledge-loading"><LoaderCircle size={18} className="spin" /> Loading labels…</div>
           ) : discoveries.length === 0 ? (
             <div className="knowledge-empty"><span><Check size={18} /></span><b>Everything is grouped</b><small>New labels appear here after emails are analyzed and before they are placed in a {section.singular}.</small></div>
@@ -293,7 +294,7 @@ export function KnowledgePage() {
           actions={<Button type="button" color="primary" size="sm" onClick={() => openEditor({ mode: 'create' })}><Plus size={13} /> Add {section.singular}</Button>}
         >
           {concepts.length > 6 && <div className="knowledge-concept-search"><Search size={15} /><Input aria-label={`Search ${section.plural}`} type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={`Search ${section.plural} and their labels…`} color="primary" /></div>}
-          {sectionData.isPending ? (
+          {sectionData.isPending && !demoMode ? (
             <div className="knowledge-loading"><LoaderCircle size={18} className="spin" /> Loading {section.plural}…</div>
           ) : conceptRows.length === 0 ? (
             <div className="knowledge-empty"><span><SectionIcon size={18} /></span><b>{search ? `No matching ${section.plural}` : `No ${section.plural} yet`}</b><small>{search ? 'Try a different search.' : `Add one yourself, or organize the extracted labels with AI.`}</small></div>

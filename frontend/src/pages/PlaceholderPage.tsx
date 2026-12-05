@@ -5,7 +5,7 @@ export function PlaceholderPage({ section, phase }: { section: string; phase: st
   return (
     <section className="placeholder-page">
       <div className="placeholder-icon"><CircleDashed size={22} /></div>
-      <span className="eyebrow"><span className="eyebrow-mark" /> MAILPILOT FOUNDATION</span>
+      
       <h1>{section}</h1>
       <p>This section is part of the planned MailPilot experience. It will be enabled as the foundation phases are completed.</p>
       <div className="placeholder-status"><LockKeyhole size={16} /><span><b>{phase || 'Unknown phase'}</b><small>Feature not implemented yet</small></span></div>
