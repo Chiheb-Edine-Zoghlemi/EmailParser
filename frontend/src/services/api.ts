@@ -1,17 +1,37 @@
-import type { CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
+import type { AccountSummary, CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
 import type { SettingsStatusResponse } from '../types/settings'
 
 const API_BASE = '/api/v1'
 
-export type SyncRequestOptions = boolean | { fullResync?: boolean; continueSync?: boolean }
+export type SyncRequestOptions = boolean | { fullResync?: boolean; continueSync?: boolean; accountId?: number | null }
 export type KnowledgeConceptSection = KnowledgeSectionId
 export type OrganizeMode = 'full' | 'new'
 
 /** The backend refuses state-changing calls without this header (blocks cross-site requests). */
 const CLIENT_HEADER = { 'X-MailPilot-Client': '1' }
 
+/**
+ * The account chosen in the top bar. Every GET request is limited to it, so
+ * pages do not pass it around; endpoints that are not per account ignore it.
+ */
+let accountScope: number | null = null
+
+export function setAccountScope(accountId: number | null) {
+  accountScope = accountId
+}
+
+function scoped(path: string, method: string | undefined) {
+  if (accountScope === null || (method && method !== 'GET')) return path
+  return `${path}${path.includes('?') ? '&' : '?'}account_id=${accountScope}`
+}
+
+/** Link to open (or download) an attachment; the browser fetches it directly. */
+export function attachmentUrl(emailId: number, attachmentId: number, download = false) {
+  return `${API_BASE}/emails/${emailId}/attachments/${attachmentId}${download ? '?download=true' : ''}`
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${API_BASE}${scoped(path, options.method)}`, {
     ...options,
     headers: { Accept: 'application/json', ...CLIENT_HEADER, ...options.headers },
   })
@@ -36,13 +56,16 @@ export const api = {
   syncGmail: (options: SyncRequestOptions = false) => {
     const fullResync = typeof options === 'boolean' ? options : options.fullResync ?? false
     const continueSync = typeof options === 'boolean' ? false : options.continueSync ?? false
+    const accountId = typeof options === 'boolean' ? null : options.accountId ?? null
     return request<JobStartResponse>('/gmail/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_resync: fullResync, continue_sync: continueSync }),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_resync: fullResync, continue_sync: continueSync, account_id: accountId }),
     })
   },
   job: (jobId: number, signal?: AbortSignal) => request<JobSummary>(`/jobs/${jobId}`, { signal }),
+  accounts: (signal?: AbortSignal) => request<AccountSummary[]>('/accounts', { signal }),
+  removeAccount: (accountId: number) => request<{ status: string; removed_emails: number }>(`/accounts/${accountId}`, { method: 'DELETE' }),
   settingsStatus: (signal?: AbortSignal) => request<SettingsStatusResponse>('/settings/status', { signal }),
   updateAiBatchSize: (aiBatchSize: number) => request<SettingsStatusResponse>('/settings/ai', {
     method: 'PUT',
@@ -80,12 +103,12 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(assignment),
   }),
-  createKnowledgeConcept: (section: KnowledgeConceptSection, concept: { name: string; description?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}`, {
+  createKnowledgeConcept: (section: KnowledgeConceptSection, concept: { name: string; description?: string | null; entity_type?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(concept),
   }),
-  updateKnowledgeConcept: (section: KnowledgeConceptSection, id: number, concept: { name: string; description?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}/${id}`, {
+  updateKnowledgeConcept: (section: KnowledgeConceptSection, id: number, concept: { name: string; description?: string | null; entity_type?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(concept),

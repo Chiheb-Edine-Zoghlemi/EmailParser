@@ -89,6 +89,19 @@ export interface GmailStatusResponse {
   last_successful_sync_at: string | null
 }
 
+export interface AccountSummary {
+  id: number
+  email: string
+  /** A sign-in token exists for this account. */
+  signed_in: boolean
+  status: string
+  last_successful_sync_at: string | null
+  resume_available: boolean
+  email_count: number
+  unread_count: number
+  created_at: string | null
+}
+
 export interface JobStartResponse {
   job_id: number
 }
@@ -115,7 +128,7 @@ export interface KnowledgeSummary {
   pending_entity_review_count: number
 }
 
-export type KnowledgeSectionId = 'categories' | 'keywords' | 'documents'
+export type KnowledgeSectionId = 'categories' | 'keywords' | 'documents' | 'entities'
 
 export interface KnowledgeConcept {
   id: number
@@ -123,6 +136,8 @@ export interface KnowledgeConcept {
   description: string | null
   email_count: number
   user_defined: boolean
+  /** Entities only: company, person, ... */
+  entity_type?: string | null
 }
 
 export interface KnowledgeLabel {
@@ -209,7 +224,7 @@ export interface EmailDetail extends EmailListItem {
   body_text: string
   body_html: string
   gmail_labels: string[]
-  attachments: { filename: string; mime_type: string | null; size_bytes: number | null }[]
+  attachments: { id: number; filename: string; mime_type: string | null; size_bytes: number | null; is_inline: boolean }[]
   entities: { id: number; name: string; entity_type: string }[]
   summary: string | null
   reasoning: string | null

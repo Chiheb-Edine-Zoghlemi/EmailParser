@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.models import (
@@ -26,18 +26,22 @@ from app.models import (
     ConceptAlias,
     DocumentType,
     Email,
+    Entity,
     ExtractedLabel,
     Keyword,
     KnowledgeCandidate,
     KnowledgeHistory,
     KnowledgeRelationship,
 )
+from app.models.models import email_entities
 from app.services.knowledge.resolver import normalize_concept
 
-LABEL_TYPES = ("main_category", "keyword", "document_type")
-SECTION_LABEL_TYPES = {"categories": "main_category", "keywords": "keyword", "documents": "document_type"}
-MODELS = {"main_category": Category, "keyword": Keyword, "document_type": DocumentType}
-NAME_LIMITS = {"main_category": 100, "keyword": 100, "document_type": 120}
+LABEL_TYPES = ("main_category", "keyword", "document_type", "entity")
+SECTION_LABEL_TYPES = {"categories": "main_category", "keywords": "keyword", "documents": "document_type", "entities": "entity"}
+MODELS = {"main_category": Category, "keyword": Keyword, "document_type": DocumentType, "entity": Entity}
+NAME_LIMITS = {"main_category": 100, "keyword": 100, "document_type": 120, "entity": 200}
+ENTITY_TYPES = ("company", "brand", "government", "person", "organization", "service", "other")
+MAX_ENTITIES_PER_EMAIL = 8
 USER_CORRECTION_MODEL = "user-correction"
 MAX_KEYWORDS_PER_EMAIL = 12
 
@@ -75,6 +79,7 @@ def create_concept(
     *,
     description: str | None = None,
     user_defined: bool = False,
+    entity_type: str | None = None,
 ) -> Any:
     name = " ".join(name.split())[: NAME_LIMITS[label_type]]
     key = normalize_concept(name)
@@ -85,6 +90,11 @@ def create_concept(
         )
     elif label_type == "keyword":
         concept = Keyword(keyword=name, normalized_keyword=key, description=description, user_defined=user_defined)
+    elif label_type == "entity":
+        concept = Entity(
+            name=name, normalized_name=key, description=description, user_defined=user_defined,
+            entity_type=entity_type if entity_type in ENTITY_TYPES else "other",
+        )
     else:
         concept = DocumentType(name=name, normalized_name=key, description=description, user_defined=user_defined)
     db.add(concept)
@@ -99,8 +109,12 @@ def record_labels(
     category: str | None,
     document_type: str | None,
     keywords: Iterable[str],
+    entities: Iterable[tuple[str, str | None, bool]] = (),
 ) -> None:
-    """Replace an email's raw labels with those from its newest analysis."""
+    """Replace an email's raw labels with those from its newest analysis.
+
+    ``entities`` holds (name, entity type, sent this email) tuples.
+    """
     email.extracted_labels.clear()
     db.flush()
     seen: set[tuple[str, str]] = set()
@@ -122,6 +136,21 @@ def record_labels(
             continue
         seen.add((label_type, key))
         email.extracted_labels.append(ExtractedLabel(label_type=label_type, name=name, normalized_name=key))
+    by_key: dict[str, ExtractedLabel] = {}
+    for raw_name, entity_type, is_sender in list(entities)[:MAX_ENTITIES_PER_EMAIL]:
+        name = " ".join(str(raw_name).split())[:220]
+        key = normalize_concept(name)[:240]
+        if not key:
+            continue
+        if key in by_key:
+            by_key[key].is_sender = by_key[key].is_sender or bool(is_sender)
+            continue
+        label = ExtractedLabel(
+            label_type="entity", name=name, normalized_name=key,
+            entity_type=entity_type if entity_type in ENTITY_TYPES else "other", is_sender=bool(is_sender),
+        )
+        by_key[key] = label
+        email.extracted_labels.append(label)
 
 
 @dataclass
@@ -200,7 +229,7 @@ def concept_email_ids(db: Session, label_type: str, concept: Any, mapping: Label
     mapping = mapping or build_mapping(db, label_type)
     keys = [key for key, mapped in mapping.concepts.items() if mapped.id == concept.id]
     ids = emails_with_labels(db, label_type, keys)
-    if isinstance(concept, (Category, Keyword)):
+    if isinstance(concept, (Category, Keyword, Entity)):
         ids.update(email.id for email in concept.emails)
     return ids
 
@@ -225,7 +254,10 @@ def apply_labels(
         emails = db.scalars(
             select(Email)
             .where(Email.id.in_(chunk))
-            .options(selectinload(Email.extracted_labels), selectinload(Email.categories), selectinload(Email.keywords))
+            .options(
+                selectinload(Email.extracted_labels), selectinload(Email.categories),
+                selectinload(Email.keywords), selectinload(Email.entities),
+            )
         ).all()
         latest_ids = (
             select(func.max(Classification.id))
@@ -233,6 +265,7 @@ def apply_labels(
             .group_by(Classification.email_id)
         )
         latest = {item.email_id: item for item in db.scalars(select(Classification).where(Classification.id.in_(latest_ids)))}
+        senders: list[tuple[int, int]] = []
         for email in emails:
             classification = latest.get(email.id)
             if classification is not None and classification.ai_model == USER_CORRECTION_MODEL:
@@ -258,7 +291,25 @@ def apply_labels(
                     if concept is not None and concept not in keywords:
                         keywords.append(concept)
                 email.keywords = keywords
+            if "entity" in label_types:
+                entities: list[Entity] = []
+                for label in labels["entity"]:
+                    concept = mappings["entity"].get(label.normalized_name)
+                    if concept is None:
+                        continue
+                    if concept not in entities:
+                        entities.append(concept)
+                    if label.is_sender:
+                        senders.append((email.id, concept.id))
+                email.entities = entities
         db.flush()
+        # Mark which linked entities sent each email (the rest are mentioned).
+        for email_id, entity_id in set(senders):
+            db.execute(
+                update(email_entities)
+                .where(email_entities.c.email_id == email_id, email_entities.c.entity_id == entity_id)
+                .values(is_primary=True)
+            )
     return len(ids)
 
 
@@ -270,7 +321,7 @@ def remove_concept(db: Session, label_type: str, concept: Any, *, action: str, r
     """
     affected = concept_email_ids(db, label_type, concept)
     name = concept_name(concept)
-    if isinstance(concept, (Category, Keyword)):
+    if isinstance(concept, (Category, Keyword, Entity)):
         concept.emails.clear()
     db.execute(delete(ConceptAlias).where(ConceptAlias.concept_type == label_type, ConceptAlias.concept_id == concept.id))
     db.execute(
@@ -315,14 +366,16 @@ class LabelStat:
         return len(self.email_ids)
 
 
-def label_stats(db: Session, label_type: str) -> list[LabelStat]:
-    """Distinct raw labels of one type, most used first."""
+def label_stats(db: Session, label_type: str, account_id: int | None = None) -> list[LabelStat]:
+    """Distinct raw labels of one type, most used first (optionally from one mailbox)."""
     names: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     emails: dict[str, set[int]] = defaultdict(set)
-    for key, name, email_id in db.execute(
-        select(ExtractedLabel.normalized_name, ExtractedLabel.name, ExtractedLabel.email_id)
-        .where(ExtractedLabel.label_type == label_type)
-    ):
+    query = select(ExtractedLabel.normalized_name, ExtractedLabel.name, ExtractedLabel.email_id).where(
+        ExtractedLabel.label_type == label_type
+    )
+    if account_id is not None:
+        query = query.join(Email, Email.id == ExtractedLabel.email_id).where(Email.account_id == account_id)
+    for key, name, email_id in db.execute(query):
         names[key][name] += 1
         emails[key].add(email_id)
     stats = [

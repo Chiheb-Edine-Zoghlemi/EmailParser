@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, true
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -20,7 +20,7 @@ from app.services.knowledge.entity_recap import generate_entity_recap
 router = APIRouter(prefix="/entities", tags=["entities"])
 
 
-def _entity_rows(db: Session, entity_id: int | None = None):
+def _entity_rows(db: Session, entity_id: int | None = None, account_id: int | None = None):
     unread = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
     statement = (
         select(
@@ -32,10 +32,13 @@ def _entity_rows(db: Session, entity_id: int | None = None):
             func.min(Email.received_at),
         )
         .outerjoin(email_entities, email_entities.c.entity_id == Entity.id)
-        .outerjoin(Email, Email.id == email_entities.c.email_id)
+        .outerjoin(Email, (Email.id == email_entities.c.email_id) & ((Email.account_id == account_id) if account_id is not None else true()))
         .group_by(Entity.id)
         .order_by(func.count(Email.id).desc(), Entity.name.asc())
     )
+    if account_id is not None:
+        # Only entities that appear in this mailbox.
+        statement = statement.having(func.count(Email.id) > 0)
     if entity_id is not None:
         statement = statement.where(Entity.id == entity_id)
     return db.execute(statement).all()
@@ -89,26 +92,29 @@ def _get_entity(db: Session, entity_id: int) -> Entity:
 
 
 @router.get("", response_model=EntityListResponse, summary="List the companies, people, and organizations found in emails")
-def list_entities(db: Session = Depends(get_db)) -> EntityListResponse:
-    rows = _entity_rows(db)
+def list_entities(account_id: int | None = None, db: Session = Depends(get_db)) -> EntityListResponse:
+    rows = _entity_rows(db, account_id=account_id)
     aliases = _aliases(db, [row[0].id for row in rows])
     return EntityListResponse(items=[_item(row, aliases) for row in rows])
 
 
 @router.get("/{entity_id}", response_model=EntityDetailResponse, summary="Read one entity: senders, categories, documents, keywords, and recap")
-def get_entity(entity_id: int, db: Session = Depends(get_db)) -> EntityDetailResponse:
+def get_entity(entity_id: int, account_id: int | None = None, db: Session = Depends(get_db)) -> EntityDetailResponse:
     rows = _entity_rows(db, entity_id)
     if not rows:
         raise HTTPException(status_code=404, detail="Entity not found")
     entity = rows[0][0]
     item = _item(rows[0], _aliases(db, [entity_id]))
     linked = select(email_entities.c.email_id).where(email_entities.c.entity_id == entity_id)
+    if account_id is not None:
+        # Senders, categories, documents, and keywords from this mailbox only.
+        linked = linked.join(Email, Email.id == email_entities.c.email_id).where(Email.account_id == account_id)
 
     sends_as = func.max(case((email_entities.c.is_primary.is_(True), 1), else_=0))
     senders = db.execute(
         select(Email.sender_email, func.max(Email.sender_name), func.count(Email.id), func.max(Email.received_at), sends_as)
         .join(email_entities, (email_entities.c.email_id == Email.id) & (email_entities.c.entity_id == entity_id))
-        .where(Email.sender_email != "")
+        .where(Email.sender_email != "", Email.id.in_(linked))
         .group_by(Email.sender_email)
         .order_by(sends_as.desc(), func.count(Email.id).desc())
     ).all()

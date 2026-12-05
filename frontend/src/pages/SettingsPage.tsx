@@ -2,7 +2,7 @@ import { Button, Input } from '@material-tailwind/react'
 import { useOutletContext } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Check, CircleHelp, Database, KeyRound, Mail, Pause, Play, RefreshCw, ShieldCheck, Sparkles, Wrench } from 'lucide-react'
+import { AlertTriangle, Check, CircleHelp, Database, KeyRound, Mail, Pause, Play, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Wrench } from 'lucide-react'
 import { JobProgress } from '../components/ui/JobProgress'
 import { api } from '../services/api'
 import type { AppOutletContext } from '../types/appContext'
@@ -15,7 +15,7 @@ function dateTime(value: string | null | undefined) {
 }
 
 export function SettingsPage() {
-  const { demoMode, data, gmailStatus, connectGmail, syncGmail } = useOutletContext<AppOutletContext>()
+  const { demoMode, data, gmailStatus, connectGmail, syncGmail, accounts } = useOutletContext<AppOutletContext>()
   const queryClient = useQueryClient()
   const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal), enabled: !demoMode, refetchInterval: 2000 })
   const [aiBatchDraft, setAiBatchDraft] = useState('5')
@@ -32,7 +32,6 @@ export function SettingsPage() {
   const otherJobRunning = jobRunning && !importing && !analyzing
   const importPaused = importJob?.status === 'paused'
   const analysisPaused = analysisJob?.status === 'paused'
-  const importCanContinue = settings.data?.sync_resume_available === true
   const pendingAnalysis = settings.data?.pending_analysis_emails ?? 0
   const geminiReady = !!settings.data?.gemini_configured && !!settings.data?.gemini_model
 
@@ -42,6 +41,8 @@ export function SettingsPage() {
   }
   const classifyMutation = useMutation({ mutationFn: (fullReprocess: boolean) => api.startClassification(fullReprocess), onSuccess: refresh })
   const pauseMutation = useMutation({ mutationFn: (jobId: number) => api.pauseJob(jobId), onSuccess: refresh })
+  // Removing an account changes every page's data, so reload everything.
+  const removeMutation = useMutation({ mutationFn: (accountId: number) => api.removeAccount(accountId), onSuccess: () => void queryClient.resetQueries() })
   const batchSizeMutation = useMutation({
     mutationFn: (size: number) => api.updateAiBatchSize(size),
     onSuccess: (updated) => {
@@ -70,42 +71,50 @@ export function SettingsPage() {
       {demoMode && <div className="settings-demo-note"><AlertTriangle size={15} /> Demo mode is showing sample dashboard data. Connections are disabled in demo mode.</div>}
 
       <section className="settings-section">
-        <div className="settings-section-title"><span>01</span><div><h2>Email import</h2><p>Copies emails from Gmail into your local archive. It does not analyze them.</p></div></div>
-        <article className="settings-card gmail-settings-card">
-          <div className="settings-card-heading"><div className="settings-card-icon settings-icon-blue"><Mail size={18} /></div><div><h3>Gmail</h3><p>{settings.data?.gmail_modifications_enabled ? 'Read access plus explicitly approved archive actions.' : 'Read-only access.'}</p></div><span className={`status-pill ${gmailStatus?.connected ? 'status-pill-green' : ''}`}><span />{gmailStatus?.connected ? 'Connected' : 'Not connected'}</span></div>
-          <div className="settings-detail-grid">
-            <div><span>Google account</span><b>{gmailStatus?.account_email ?? 'No account connected'}</b></div>
-            <div><span>OAuth client file</span><b>{gmailStatus?.credentials_configured ? 'Configured' : 'Missing'}</b></div>
-            <div><span>Last complete import</span><b>{dateTime(gmailStatus?.last_successful_sync_at)}</b></div>
-            <div><span>Emails in archive</span><b>{(data?.stats.total_emails ?? 0).toLocaleString()}</b></div>
-          </div>
+        <div className="settings-section-title"><span>01</span><div><h2>Email import</h2><p>Copies emails from your Gmail accounts into this archive. It does not analyze them.</p></div></div>
+        <article className="settings-card">
+          <div className="settings-card-heading"><div className="settings-card-icon settings-icon-blue"><Mail size={18} /></div><div><h3>Gmail accounts</h3><p>{settings.data?.gmail_modifications_enabled ? 'Read access plus archive actions you approve.' : 'Read-only access.'} Each account keeps its own import progress.</p></div><span className={`status-pill ${accounts.length ? 'status-pill-green' : ''}`}><span />{accounts.length ? `${accounts.length} connected` : 'None connected'}</span></div>
           {!demoMode && !gmailStatus?.credentials_configured && <div className="settings-inline-callout"><CircleHelp size={15} /><span>Place your Google Desktop OAuth client JSON at <code>credentials/credentials.json</code>. The credentials directory is excluded from Git.</span></div>}
           {importing && <JobProgress job={importJob} startingMessage="Starting import…" label="Import progress" completedLabel="imported" />}
-          {!importing && importPaused && <div className="settings-paused-note" role="status"><Pause size={14} /> Import is paused. Continue picks up from the last saved page.</div>}
+          {!importing && importPaused && <div className="settings-paused-note" role="status"><Pause size={14} /> Import is paused. Continue picks up from each account's last saved page.</div>}
+          {accounts.length > 0 && <ul className="account-list">
+            {accounts.map((account) => (
+              <li key={account.id} className="account-row">
+                <span className="account-avatar" aria-hidden="true">{account.email.charAt(0).toUpperCase()}</span>
+                <div className="account-copy">
+                  <b>{account.email}</b>
+                  <small>{account.email_count.toLocaleString()} emails · {account.unread_count.toLocaleString()} unread · last import {dateTime(account.last_successful_sync_at)}</small>
+                </div>
+                <div className="account-actions">
+                  {!account.signed_in && <span className="status-pill">Signed out</span>}
+                  {account.resume_available && <span className="status-pill account-paused">Unfinished</span>}
+                  <Button className="button button-secondary" onClick={() => syncGmail.mutate({ accountId: account.id, continueSync: account.resume_available })} disabled={demoMode || jobRunning || syncGmail.isPending || !account.signed_in} title={busyReason('the current job')}>
+                    {account.resume_available ? <><Play size={14} /> Continue</> : <><RefreshCw size={14} /> Import</>}
+                  </Button>
+                  <Button className="button button-secondary" onClick={() => { if (window.confirm(`Rebuild ${account.email} from Gmail? Its local emails no longer in Gmail are removed. Analysis of unchanged emails is kept.`)) syncGmail.mutate({ accountId: account.id, fullResync: true }) }} disabled={demoMode || jobRunning || syncGmail.isPending || !account.signed_in}>Full refresh</Button>
+                  <Button className="icon-button account-remove" aria-label={`Remove ${account.email}`} title="Remove account" onClick={() => { if (window.confirm(`Remove ${account.email}? Its ${account.email_count.toLocaleString()} emails and their analysis are deleted from this archive. Nothing changes in Gmail.`)) removeMutation.mutate(account.id) }} disabled={demoMode || jobRunning || removeMutation.isPending}><Trash2 size={16} /></Button>
+                </div>
+              </li>
+            ))}
+          </ul>}
           <div className="settings-card-actions">
-            {!gmailStatus?.connected ? (
-              <Button className="button button-primary" onClick={() => connectGmail.mutate()} disabled={demoMode || !gmailStatus?.credentials_configured || connectGmail.isPending || jobRunning}>
-                {connecting ? 'Waiting for Google…' : connectGmail.isPending ? 'Starting…' : 'Connect Gmail'}
-              </Button>
-            ) : importing ? (
+            {importing ? (
               <Button className="button button-secondary" onClick={() => importJob && pauseMutation.mutate(importJob.id)} disabled={pausing}><Pause size={14} /> {pausing ? 'Pausing after this page…' : 'Pause import'}</Button>
             ) : (
               <>
-                {importCanContinue
-                  ? <Button className="button button-primary" onClick={() => syncGmail.mutate({ continueSync: true })} disabled={demoMode || syncGmail.isPending || jobRunning} title={busyReason('the current job')}><Play size={14} /> Continue import</Button>
-                  : <Button className="button button-primary" onClick={() => syncGmail.mutate(false)} disabled={demoMode || syncGmail.isPending || jobRunning} title={busyReason('the current job')}><RefreshCw size={14} /> Import new emails</Button>}
-                <Button className="button button-secondary" onClick={() => { if (window.confirm('Rebuild the local archive from the current Gmail mailbox? Local emails no longer in Gmail are removed. Analysis of unchanged emails is kept.')) syncGmail.mutate(true) }} disabled={demoMode || syncGmail.isPending || jobRunning}>
-                  Full refresh
+                {accounts.length > 1 && <Button className="button button-primary" onClick={() => syncGmail.mutate(false)} disabled={demoMode || jobRunning || syncGmail.isPending} title={busyReason('the current job')}><RefreshCw size={14} /> Import all accounts</Button>}
+                <Button className={`button ${accounts.length ? 'button-secondary' : 'button-primary'}`} onClick={() => connectGmail.mutate()} disabled={demoMode || !gmailStatus?.credentials_configured || connectGmail.isPending || jobRunning}>
+                  <Plus size={14} /> {connecting ? 'Waiting for Google…' : connectGmail.isPending ? 'Starting…' : accounts.length ? 'Add another account' : 'Connect Gmail'}
                 </Button>
-                {settings.data?.gmail_modifications_enabled && <Button className="button button-secondary" onClick={() => connectGmail.mutate()} disabled={demoMode || connectGmail.isPending || jobRunning}>{connectGmail.isPending ? 'Opening Google…' : 'Reconnect for archive access'}</Button>}
               </>
             )}
-            {connecting && <span className="settings-progress">Waiting for the browser callback. If you closed the tab without approving, this sign-in expires after 2 minutes.</span>}
+            {connecting && <span className="settings-progress">Finish signing in in your browser. Choose the account to add; this expires after 2 minutes.</span>}
             {analyzing && <span className="settings-progress">Analysis is running. Pause it to import.</span>}
           </div>
-          {(connectGmail.isError || syncGmail.isError || (importJob?.status === 'failed' && !importing)) && <div className="inline-error" role="alert">{connectGmail.error?.message ?? syncGmail.error?.message ?? importJob?.message}</div>}
+          {(connectGmail.isError || syncGmail.isError || removeMutation.isError || (importJob?.status === 'failed' && !importing)) && <div className="inline-error" role="alert">{connectGmail.error?.message ?? syncGmail.error?.message ?? removeMutation.error?.message ?? importJob?.message}</div>}
           {!importing && importJob?.status === 'completed' && importJob.message && <div className="settings-done-note" role="status"><Check size={14} /> {importJob.message}</div>}
-          <div className="settings-card-footnote"><ShieldCheck size={14} /><span>OAuth uses {settings.data?.gmail_modifications_enabled ? <><code>gmail.readonly</code> and <code>gmail.modify</code></> : <code>gmail.readonly</code>}. Email data is stored in local SQLite.</span><Check size={14} /></div>
+          {removeMutation.data && <div className="settings-done-note" role="status"><Check size={14} /> Account removed with {removeMutation.data.removed_emails.toLocaleString()} emails.</div>}
+          <div className="settings-card-footnote"><ShieldCheck size={14} /><span>Each account signs in separately and uses {settings.data?.gmail_modifications_enabled ? <><code>gmail.readonly</code> and <code>gmail.modify</code></> : <code>gmail.readonly</code>}. Email data is stored in local SQLite.</span></div>
         </article>
       </section>
 

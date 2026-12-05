@@ -1,13 +1,14 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Navigate, useNavigate, useOutletContext, useSearchParams } from 'react-router-dom'
+import { Link, Navigate, useNavigate, useOutletContext, useSearchParams } from 'react-router-dom'
 import { Button, Input } from '@material-tailwind/react'
-import { AlertCircle, ArrowUpRight, Check, ChevronDown, Inbox, LoaderCircle, Merge, Search, UsersRound, X } from 'lucide-react'
+import { AlertCircle, ArrowUpRight, Inbox, LoaderCircle, Search, UsersRound, Wand } from 'lucide-react'
 import { entityTypeIcon, entityTypeLabel } from '../components/entities/entityTypes'
+import { JobProgress } from '../components/ui/JobProgress'
 import { MaterialSelect } from '../components/ui/MaterialSelect'
 import { api } from '../services/api'
 import type { AppOutletContext } from '../types/appContext'
-import type { EntityItem, KnowledgeCandidate } from '../types/dashboard'
+import type { EntityItem } from '../types/dashboard'
 
 const sortOptions = [
   { value: 'emails', label: 'Most emails' },
@@ -19,53 +20,26 @@ function plural(count: number, one: string, many: string) {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`
 }
 
-function ReviewQueue({ candidates }: { candidates: KnowledgeCandidate[] }) {
-  const queryClient = useQueryClient()
-  const [open, setOpen] = useState(true)
-  const review = useMutation({
-    mutationFn: ({ id, decision }: { id: number; decision: 'create' | 'merge' | 'reject' }) => api.reviewCandidate(id, decision),
-    onSuccess: () => {
-      for (const key of ['entity-candidates', 'entities', 'entity', 'knowledge-summary', 'email']) void queryClient.invalidateQueries({ queryKey: [key] })
-    },
-  })
-  return (
-    <section className="knowledge-panel knowledge-collapsible entity-review">
-      <div className="knowledge-panel-heading">
-        <button type="button" className="knowledge-collapse-toggle" aria-expanded={open} aria-controls="entity-review-list" onClick={() => setOpen((value) => !value)}>
-          <ChevronDown size={16} className={`knowledge-chevron ${open ? 'knowledge-chevron-open' : ''}`} />
-          <span className="knowledge-panel-icon"><UsersRound size={16} /></span>
-          <span className="knowledge-collapse-copy"><b>Awaiting review</b><small>The AI was not sure whether these are new or match an entity you already have.</small></span>
-          <span className="knowledge-collapse-count">{candidates.length.toLocaleString()}</span>
-        </button>
-      </div>
-      {open && <div id="entity-review-list">
-        {review.isError && <div className="inline-error" role="alert">{review.error.message}</div>}
-        <ul className="discovery-list">
-          {candidates.map((candidate) => (
-            <li key={candidate.id} className="discovery-row">
-              <div className="discovery-copy"><b>{candidate.candidate_name}</b><small>{candidate.description || candidate.evidence || 'No description'}</small></div>
-              <div className="discovery-actions">
-                <Button size="sm" color="primary" onClick={() => review.mutate({ id: candidate.id, decision: 'create' })} disabled={review.isPending}><Check size={13} /> Add</Button>
-                {candidate.proposed_match_id && <Button size="sm" variant="outline" color="secondary" onClick={() => review.mutate({ id: candidate.id, decision: 'merge' })} disabled={review.isPending}><Merge size={13} /> Same as suggestion</Button>}
-                <Button size="sm" variant="ghost" color="error" onClick={() => review.mutate({ id: candidate.id, decision: 'reject' })} disabled={review.isPending}><X size={13} /> Reject</Button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      </div>}
-    </section>
-  )
-}
-
 export function EntitiesPage() {
-  const { demoMode } = useOutletContext<AppOutletContext>()
+  const { demoMode, dashboard } = useOutletContext<AppOutletContext>()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const [params] = useSearchParams()
   const [query, setQuery] = useState('')
   const [type, setType] = useState('all')
   const [sort, setSort] = useState('emails')
   const entities = useQuery({ queryKey: ['entities'], queryFn: ({ signal }) => api.entities(signal), enabled: !demoMode })
-  const candidates = useQuery({ queryKey: ['entity-candidates'], queryFn: ({ signal }) => api.knowledgeCandidates('entity', signal), enabled: !demoMode })
+  const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal), enabled: !demoMode })
+  const geminiReady = !!settings.data?.gemini_configured && !!settings.data?.gemini_model
+
+  const job = dashboard.data?.latest_job
+  const jobRunning = ['queued', 'running'].includes(job?.status ?? '')
+  const organizeJob = job?.job_type === 'knowledge_organize_entities' ? job : null
+  const organizing = !!organizeJob && ['queued', 'running'].includes(organizeJob.status)
+  const organize = useMutation({
+    mutationFn: () => api.organizeKnowledge('entities', 'full'),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+  })
 
   const items = entities.data?.items ?? []
   const typeCounts = useMemo(() => {
@@ -84,6 +58,13 @@ export function EntitiesPage() {
     return filtered
   }, [items, query, sort, type])
 
+  function startOrganize() {
+    const confirmed = window.confirm(
+      'Organize entities with Gemini? It merges different spellings of the same company, brand, or person (for example Amazon.de and Amazon EU into Amazon) and updates every email. Different entities are never grouped together. Entities you created or edited stay as they are.',
+    )
+    if (confirmed) organize.mutate()
+  }
+
   // Older links opened an entity with ?open=<id>; it now has its own page.
   const legacyOpen = Number(params.get('open'))
   if (legacyOpen) return <Navigate to={`/entities/${legacyOpen}`} replace />
@@ -92,10 +73,17 @@ export function EntitiesPage() {
     <div className="email-explorer entities-page">
       <div className="email-explorer-heading">
         <div><h1>Entities</h1><p>Companies, brands, people, services, and organizations that send you email or appear in it. Open one to see its senders, emails, documents, and why you hear from it.</p></div>
-        {!demoMode && entities.data && <div className="email-result-total"><b>{items.length.toLocaleString()}</b><span>{items.length === 1 ? 'entity' : 'entities'}</span></div>}
+        {!demoMode && <div className="explorer-heading-actions">
+          {entities.data && <div className="email-result-total"><b>{items.length.toLocaleString()}</b><span>{items.length === 1 ? 'entity' : 'entities'}</span></div>}
+          <Button className="button button-secondary" onClick={startOrganize} disabled={!geminiReady || jobRunning || organize.isPending || items.length === 0} title={geminiReady ? 'Merge duplicate entities with AI' : 'Set GEMINI_API_KEY and GEMINI_MODEL to use AI'}>
+            {organizing || organize.isPending ? <LoaderCircle className="spin" size={14} /> : <Wand size={14} />} {organizing ? 'Organizing…' : 'Organize entities'}
+          </Button>
+          <Link className="subtle-link explorer-knowledge-link" to="/knowledge?tab=entities">Edit list <ArrowUpRight size={13} /></Link>
+        </div>}
       </div>
-
-      {!demoMode && (candidates.data?.length ?? 0) > 0 && <ReviewQueue candidates={candidates.data!} />}
+      {organize.isError && <div className="inline-error" role="alert">{organize.error.message}</div>}
+      {(organize.isPending || organizing) && <JobProgress job={organizeJob} startingMessage="Starting to organize entities…" label="Organizing entities" completedLabel="organized" />}
+      {!organizing && organizeJob?.status === 'completed' && organizeJob.message && <div className="knowledge-notice" role="status">{organizeJob.message}</div>}
 
       {!demoMode && items.length > 0 && <div className="entities-toolbar">
         <label className="archive-explorer-search"><Search size={17} /><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search entities or other names" aria-label="Search entities" />{query && <Button type="button" onClick={() => setQuery('')}>Clear</Button>}</label>
@@ -108,7 +96,7 @@ export function EntitiesPage() {
       {demoMode ? <div className="email-explorer-empty"><Inbox size={24} /><b>Connect a local archive to explore entities</b><span>Demo preview data stays separate from the real email archive.</span></div>
         : entities.isPending ? <div className="email-explorer-state"><LoaderCircle className="spin" size={20} /> Loading entities…</div>
           : entities.isError ? <div className="email-explorer-empty email-explorer-error"><AlertCircle size={22} /><b>Could not load entities</b><span>{entities.error.message}</span></div>
-            : visible.length === 0 ? <div className="email-explorer-empty"><UsersRound size={24} /><b>{items.length ? 'No entities match these filters' : 'No entities found yet'}</b><span>{items.length ? 'Try another search or type.' : 'Entities appear after emails are analyzed. Start analysis in Settings.'}</span></div>
+            : visible.length === 0 ? <div className="email-explorer-empty"><UsersRound size={24} /><b>{items.length ? 'No entities match these filters' : 'No entities yet'}</b><span>{items.length ? 'Try another search or type.' : 'Entities appear after emails are analyzed. New names wait in the Knowledge center until they are organized.'}</span></div>
               : <section className="archive-explorer-grid" aria-label="Entities">
                 {visible.map((item) => {
                   const Icon = entityTypeIcon(item.entity_type)

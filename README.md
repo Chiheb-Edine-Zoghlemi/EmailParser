@@ -41,9 +41,17 @@ AI/knowledge workflow are implemented:
 - Knowledge Center tabs for categories, keywords, and document types, each with
   collapsible **New discoveries** (unassigned labels) and concept lists that you
   can add to, rename, remove, and reassign labels in.
-- Entities (companies, brands, people, services, organizations) are matched
-  against known entities. The AI marks which entity sent each email and which
-  are only mentioned. The Entities page replaces the former Companies & Senders
+- Several Gmail accounts can be connected. Settings lists each account with
+  its email count and import status, and can import, continue, fully refresh,
+  or remove each one (removing deletes that account's emails from the archive,
+  never from Gmail). Each account has its own sign-in token and import
+  position. An account picker in the top bar limits every page to one account.
+- Entities (companies, brands, people, services, organizations) go through the
+  same raw-label pipeline as categories and keywords, with an Entities tab in
+  the Knowledge Center. Organizing entities only merges names of the same thing
+  (Amazon.de and Amazon EU into Amazon) and never groups different entities.
+  New names are placed automatically after each analysis. The AI marks which
+  entity sent each email and which are only mentioned. The Entities page replaces the former Companies & Senders
   page: each entity has its own page with its sender addresses, its emails
   (filterable, most important first), categories, documents with attachments,
   and keywords, plus an AI recap of why you receive these emails (a purchase, a
@@ -65,6 +73,11 @@ AI/knowledge workflow are implemented:
   counts, linked to the matching local email filters. The Documents page lists
   only emails with attachments, grouped by document type (invoice, receipt,
   flight ticket, bank statement, contract, and so on).
+- Attachments: images shown inside an email (logos, signatures) are not
+  counted as attachments, so Documents lists only emails with real files.
+  Files are fetched from Gmail when you open or download them and are not
+  stored locally. PDFs, images, and plain text open in the browser; every other
+  type (including HTML and SVG, which could run scripts) is always downloaded.
 - Email detail renders stored HTML in a sandbox. Inline images always show;
   remote images (which can act as read receipts) load only after **Show
   images**. Sender favicons are best effort with an initials fallback.
@@ -175,14 +188,17 @@ frontend-only and is never written to SQLite.
 | `GET` | `/api/v1/emails` | Search and filter the local archive (query, sender, category, keyword, read state, attachments, date, scores, page) |
 | `GET` | `/api/v1/emails/{id}` | Read local message body, attachment metadata, extraction, and classification history |
 | `GET` | `/api/v1/gmail/status` | Read local Gmail connection status |
-| `POST` | `/api/v1/gmail/connect` | Start local Desktop OAuth |
+| `GET` | `/api/v1/emails/{id}/attachments/{attachment_id}` | Open (or with `?download=true` download) an attachment, fetched from Gmail |
+| `POST` | `/api/v1/gmail/connect` | Sign in with Google to add (or reconnect) an account |
+| `GET` | `/api/v1/accounts` | List connected accounts with email counts and import status |
+| `DELETE` | `/api/v1/accounts/{id}` | Remove an account and its emails from the archive |
 | `POST` | `/api/v1/gmail/sync` | Start an import: new changes, `{"continue_sync": true}` to resume, or `{"full_resync": true}` to rebuild |
 | `GET` | `/api/v1/jobs/{job_id}` | Poll background job progress |
 | `POST` | `/api/v1/jobs/{job_id}/pause` | Pause a running import or analysis after its current batch |
 | `GET` | `/api/v1/settings/status` | Read non-secret configuration status |
 | `POST` | `/api/v1/ai/classify` | Start classification of unprocessed local messages |
 | `GET` | `/api/v1/knowledge/summary` | Count concepts, entities, and unassigned labels |
-| `GET` | `/api/v1/knowledge/sections/{section}` | List a section's concepts with their raw labels, plus new discoveries (`categories`, `keywords`, `documents`) |
+| `GET` | `/api/v1/knowledge/sections/{section}` | List a section's concepts with their raw labels, plus new discoveries (`categories`, `keywords`, `documents`, `entities`) |
 | `POST` | `/api/v1/knowledge/sections/{section}/organize` | Group raw labels with Gemini (`{"mode": "full"}` to rebuild, `"new"` to place unassigned labels only) |
 | `POST` | `/api/v1/knowledge/sections/{section}/labels` | Assign a raw label to a concept, to a new concept, or back to new discoveries |
 | `POST`, `PATCH`, `DELETE` | `/api/v1/knowledge/concepts/{section}[/{id}]` | Add, rename, or remove a concept |
@@ -192,6 +208,9 @@ frontend-only and is never written to SQLite.
 | `GET` | `/api/v1/entities/{id}` | Read one entity: senders, categories, documents, keywords, and recap (its emails come from `/api/v1/emails?entity={id}`) |
 | `POST` | `/api/v1/entities/{id}/recap` | Write or refresh the AI recap of why you receive these emails |
 | `POST` | `/api/v1/emails/{id}/feedback` | Save a user correction |
+
+Read endpoints for emails, the dashboard, explorers, entities, Knowledge
+sections, and cleanup accept `?account_id=` to limit results to one account.
 
 The frontend API client is in `frontend/src/services/api.ts`. SQLite is only
 accessed by the backend. CORS is limited to the local Vite origin by default.

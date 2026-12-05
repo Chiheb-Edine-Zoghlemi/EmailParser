@@ -85,6 +85,19 @@ class LabelAssignmentBatch(BaseModel):
     assignments: list[LabelAssignment] = Field(default_factory=list)
 
 
+class EntityAssignment(BaseModel):
+    label_id: int
+    # The known entity's exact name when it is the same thing, else a clean new name.
+    entity: str = Field(min_length=1, max_length=200)
+    entity_type: Literal["company", "brand", "government", "person", "organization", "service", "other"] = "company"
+
+
+class EntityAssignmentBatch(BaseModel):
+    """Which real-world entity each extracted entity name refers to."""
+
+    assignments: list[EntityAssignment] = Field(default_factory=list)
+
+
 class ConceptResolution(BaseModel):
     candidate_name: str
     concept_type: str

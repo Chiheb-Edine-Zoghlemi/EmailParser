@@ -31,6 +31,7 @@ from app.schemas.dashboard import (
 )
 from app.services.jobs import JobAlreadyRunning, job_runner
 from app.services.knowledge.labels import (
+    ENTITY_TYPES,
     MODELS,
     NAME_LIMITS,
     SECTION_LABEL_TYPES,
@@ -72,6 +73,14 @@ def _get_concept(db: Session, label_type: str, concept_id: int):
     return concept
 
 
+def _entity_type(value: str | None) -> str:
+    if value is None:
+        return "other"
+    if value not in ENTITY_TYPES:
+        raise HTTPException(status_code=422, detail=f"Entity type must be one of: {', '.join(ENTITY_TYPES)}")
+    return value
+
+
 def _clean_name(label_type: str, value: str) -> str:
     name = " ".join(value.split())
     if not normalize_concept(name):
@@ -104,10 +113,11 @@ def knowledge_summary(db: Session = Depends(get_db)) -> KnowledgeSummaryResponse
     response_model=KnowledgeSectionResponse,
     summary="List one section's concepts, the raw labels grouped into each, and unassigned labels",
 )
-def knowledge_section(section: str, db: Session = Depends(get_db)) -> KnowledgeSectionResponse:
+def knowledge_section(section: str, account_id: int | None = None, db: Session = Depends(get_db)) -> KnowledgeSectionResponse:
     label_type = _label_type(section)
     mapping = build_mapping(db, label_type)
-    stats = label_stats(db, label_type)
+    # With an account, counts and discoveries come from that mailbox only.
+    stats = label_stats(db, label_type, account_id)
     labels_by_concept: dict[int, list[KnowledgeLabelItem]] = {}
     emails_by_concept: dict[int, set[int]] = {}
     discoveries: list[KnowledgeLabelItem] = []
@@ -128,6 +138,7 @@ def knowledge_section(section: str, db: Session = Depends(get_db)) -> KnowledgeS
             description=concept.description,
             email_count=len(emails_by_concept.get(concept.id, ())),
             user_defined=concept.user_defined,
+            entity_type=getattr(concept, "entity_type", None),
             labels=labels_by_concept.get(concept.id, []),
         )
         for concept in list_concepts(db, label_type)
@@ -227,7 +238,10 @@ def create_section_concept(
     name = _clean_name(label_type, request.name)
     if find_concept(db, label_type, name) is not None:
         raise HTTPException(status_code=409, detail="That concept already exists")
-    concept = create_concept(db, label_type, name, description=request.description, user_defined=True)
+    concept = create_concept(
+        db, label_type, name, description=request.description, user_defined=True,
+        entity_type=_entity_type(request.entity_type),
+    )
     db.add(KnowledgeHistory(
         concept_type=label_type, concept_id=concept.id, action="created_by_user",
         new_value=name, reason="Added manually in the Knowledge center.",
@@ -238,6 +252,7 @@ def create_section_concept(
     db.commit()
     return KnowledgeConceptResponse(
         id=concept.id, name=name, description=concept.description, email_count=len(affected), user_defined=True,
+        entity_type=getattr(concept, "entity_type", None),
     )
 
 
@@ -275,6 +290,8 @@ def update_section_concept(
         apply_labels(db, (label_type,), affected)
     if "description" in request.model_fields_set:
         concept.description = request.description
+    if request.entity_type is not None and label_type == "entity":
+        concept.entity_type = _entity_type(request.entity_type)
     concept.user_defined = True
     db.commit()
     return KnowledgeConceptResponse(
@@ -283,6 +300,7 @@ def update_section_concept(
         description=concept.description,
         email_count=len(concept_email_ids(db, label_type, concept)),
         user_defined=True,
+        entity_type=getattr(concept, "entity_type", None),
     )
 
 

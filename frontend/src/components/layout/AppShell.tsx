@@ -4,11 +4,13 @@ import { Menu, Moon, Sun, Monitor, Search, CheckCircle2, X } from 'lucide-react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Sidebar } from './Sidebar'
-import { api, type SyncRequestOptions } from '../../services/api'
+import { MaterialSelect } from '../ui/MaterialSelect'
+import { api, setAccountScope, type SyncRequestOptions } from '../../services/api'
 import { demoDashboard } from '../../services/demo'
 import { useTheme, type ThemeChoice } from '../../context/ThemeProvider'
 
 const demoMode = import.meta.env.VITE_DEMO_MODE === 'true'
+const ACCOUNT_KEY = 'mailpilot-account'
 
 function pageName(path: string) {
   const names: Record<string, string> = {
@@ -36,6 +38,19 @@ export function AppShell() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { theme, setTheme } = useTheme()
+  // The account filter applies to every page; null means all accounts.
+  const [accountId, setAccountId] = useState<number | null>(() => {
+    let saved: number | null = null
+    try { saved = Number(window.localStorage.getItem(ACCOUNT_KEY)) || null } catch { saved = null }
+    setAccountScope(saved)
+    return saved
+  })
+  function chooseAccount(next: number | null) {
+    setAccountScope(next)
+    setAccountId(next)
+    try { window.localStorage.setItem(ACCOUNT_KEY, next ? String(next) : '') } catch { /* storage unavailable */ }
+    void queryClient.resetQueries()
+  }
   useEffect(() => {
     setArchiveQuery(new URLSearchParams(location.search).get('q') || '')
   }, [location.search])
@@ -53,6 +68,12 @@ export function AppShell() {
     enabled: !demoMode,
     refetchInterval: (query) => ['queued', 'running'].includes(query.state.data?.latest_job?.status ?? '') ? 2000 : false,
   })
+  const accountsQuery = useQuery({ queryKey: ['accounts'], queryFn: ({ signal }) => api.accounts(signal), enabled: !demoMode })
+  const accounts = accountsQuery.data ?? []
+  useEffect(() => {
+    // The chosen account was removed: go back to all accounts.
+    if (accountId !== null && accountsQuery.data && !accountsQuery.data.some((account) => account.id === accountId)) chooseAccount(null)
+  }, [accountId, accountsQuery.data]) // eslint-disable-line react-hooks/exhaustive-deps
   const gmailStatusQuery = useQuery({
     queryKey: ['gmail-status'],
     queryFn: ({ signal }) => api.gmailStatus(signal),
@@ -120,7 +141,7 @@ export function AppShell() {
 
   useEffect(() => {
     if (latestJobId === undefined || ['queued', 'running'].includes(latestJobStatus ?? '')) return
-    for (const key of ['explorer', 'emails', 'email', 'knowledge-summary', 'knowledge-section', 'entities', 'entity', 'entity-candidates']) {
+    for (const key of ['explorer', 'emails', 'email', 'knowledge-summary', 'knowledge-section', 'entities', 'entity', 'entity-candidates', 'accounts']) {
       void queryClient.invalidateQueries({ queryKey: [key] })
     }
   }, [latestJobId, latestJobStatus, queryClient])
@@ -136,6 +157,15 @@ export function AppShell() {
             <Input aria-label="Search all emails" placeholder="Search emails by subject, sender, or text" value={archiveQuery} onChange={(event) => setArchiveQuery(event.target.value)} />
             {archiveQuery && <button type="button" className="search-clear" aria-label="Clear search" onClick={() => setArchiveQuery('')}><X size={14} /></button>}
           </form>
+          {accounts.length > 1 && (
+            <MaterialSelect
+              ariaLabel="Account"
+              value={accountId ? String(accountId) : ''}
+              onValueChange={(value) => chooseAccount(value ? Number(value) : null)}
+              className="account-select"
+              options={[{ value: '', label: 'All accounts' }, ...accounts.map((account) => ({ value: String(account.id), label: account.email }))]}
+            />
+          )}
           <div className="theme-switch" role="radiogroup" aria-label="Color theme">
             {themeOptions.map(({ value, label, Icon }) => (
               <button key={value} type="button" role="radio" aria-checked={theme === value} aria-label={label} title={label} className={theme === value ? 'theme-switch-active' : ''} onClick={() => setTheme(value)}>
@@ -153,6 +183,8 @@ export function AppShell() {
             gmailStatus,
             connectGmail: connectMutation,
             syncGmail: syncMutation,
+            accountId,
+            accounts,
           }} />
         </main>
       </div>

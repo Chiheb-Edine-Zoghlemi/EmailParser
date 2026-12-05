@@ -1,0 +1,103 @@
+"""Connected Gmail accounts: add (sign in), list with status, and remove."""
+
+import logging
+
+from sqlalchemy import case, delete, func, select
+from sqlalchemy.orm import Session
+
+from app.database.session import SessionLocal
+from app.models import Email, GmailAccount, SyncState
+from app.services.gmail.auth import (
+    authenticate_interactively,
+    build_client,
+    new_token_file,
+    save_token,
+    token_path_for,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def resume_available(state: SyncState | None) -> bool:
+    return bool(
+        state
+        and (
+            state.status in {"syncing", "sync_incomplete"}
+            or state.full_sync_generation
+            or state.incremental_sync_start_history_id
+        )
+    )
+
+
+def connect_account(_job_id: int) -> None:
+    """Sign in with Google and add the account, or refresh it if it already exists."""
+    credentials = authenticate_interactively()
+    profile = build_client(credentials).users().getProfile(userId="me").execute()
+    email = str(profile.get("emailAddress") or "").strip().lower()
+    if not email:
+        raise RuntimeError("Google did not return the account's email address.")
+    with SessionLocal() as db:
+        account = db.scalar(select(GmailAccount).where(func.lower(GmailAccount.email) == email))
+        if account is None:
+            first = db.scalar(select(func.count(GmailAccount.id))) == 0
+            account = GmailAccount(email=email, token_file="pending")
+            db.add(account)
+            db.flush()
+            account.token_file = new_token_file(account.id, first=first)
+        save_token(token_path_for(account), credentials)
+        state = db.get(SyncState, account.id) or SyncState(id=account.id)
+        state.account_email = email
+        state.history_id = state.history_id or (str(profile.get("historyId") or "") or None)
+        if state.status in {None, "", "disconnected"}:
+            state.status = "connected"
+        db.add(state)
+        db.commit()
+        logger.info("Connected Gmail account %s as account %s", email, account.id)
+
+
+def account_rows(db: Session) -> list[dict]:
+    unread = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
+    counts = {
+        account_id: (total, unread_count)
+        for account_id, total, unread_count in db.execute(
+            select(Email.account_id, func.count(Email.id), unread).group_by(Email.account_id)
+        )
+    }
+    rows = []
+    for account in db.scalars(select(GmailAccount).order_by(GmailAccount.id)):
+        state = db.get(SyncState, account.id)
+        total, unread_count = counts.get(account.id, (0, 0))
+        rows.append({
+            "id": account.id,
+            "email": account.email,
+            "signed_in": token_path_for(account).is_file(),
+            "status": state.status if state else "connected",
+            "last_successful_sync_at": state.last_successful_sync_at if state else None,
+            "resume_available": resume_available(state),
+            "email_count": total,
+            "unread_count": unread_count,
+            "created_at": account.created_at,
+        })
+    return rows
+
+
+def remove_account(db: Session, account_id: int) -> int:
+    """Delete the account, its emails (with their analysis), import state, and token."""
+    account = db.get(GmailAccount, account_id)
+    if account is None:
+        raise LookupError("Account not found")
+    removed = int(db.scalar(select(func.count(Email.id)).where(Email.account_id == account_id)) or 0)
+    # Explicit deletes: the foreign-key cascade also covers this, but only when
+    # SQLite foreign keys are on, which is not guaranteed for every connection.
+    db.execute(delete(Email).where(Email.account_id == account_id))
+    state = db.get(SyncState, account_id)
+    if state is not None:
+        db.delete(state)
+    token = token_path_for(account)
+    db.delete(account)
+    db.commit()
+    try:
+        token.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not delete the token file %s", token)
+    return removed

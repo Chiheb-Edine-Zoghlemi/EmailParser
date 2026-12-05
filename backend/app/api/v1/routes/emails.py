@@ -1,13 +1,17 @@
 import re
 from datetime import datetime
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from googleapiclient.errors import HttpError
 from sqlalchemy import Integer, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.database.session import get_db
-from app.models import Classification, Email, Entity, Keyword
+from app.models import Attachment, Classification, Email, Entity, Keyword
 from app.schemas.dashboard import EmailDetailResponse, EmailListItem, EmailSearchResponse
+from app.services.gmail.attachments import SAFE_INLINE_TYPES, fetch_attachment
+from app.services.gmail.auth import GmailAuthenticationError
 
 router = APIRouter(prefix="/emails", tags=["emails"])
 
@@ -29,6 +33,7 @@ def _search_statement(
     keyword: str | None,
     document_type: str | None,
     entity: int | None,
+    account_id: int | None,
     unread: bool | None,
     has_attachments: bool | None,
     requires_action: bool | None,
@@ -75,6 +80,8 @@ def _search_statement(
         statement = statement.where(latest.document_type.ilike(f"%{document_type.strip()}%"))
     if entity is not None:
         statement = statement.where(Email.entities.any(Entity.id == entity))
+    if account_id is not None:
+        statement = statement.where(Email.account_id == account_id)
     if unread is not None:
         statement = statement.where(Email.is_read.is_(not unread))
     if has_attachments is not None:
@@ -130,6 +137,7 @@ def search_emails(
     keyword: str | None = Query(default=None, max_length=100),
     document_type: str | None = Query(default=None, max_length=120),
     entity: int | None = Query(default=None, ge=1),
+    account_id: int | None = Query(default=None, ge=1),
     unread: bool | None = None,
     has_attachments: bool | None = None,
     requires_action: bool | None = None,
@@ -144,7 +152,7 @@ def search_emails(
 ) -> EmailSearchResponse:
     def execute(use_fts: bool):
         statement = _search_statement(
-            q, sender, category, keyword, document_type, entity, unread, has_attachments, requires_action,
+            q, sender, category, keyword, document_type, entity, account_id, unread, has_attachments, requires_action,
             min_importance, min_urgency, date_from, date_to, sort, use_fts,
         )
         count_statement = select(func.count()).select_from(statement.order_by(None).subquery())
@@ -195,7 +203,10 @@ def get_email(email_id: int, db: Session = Depends(get_db)) -> EmailDetailRespon
         body_html=email.body_html or "",
         gmail_labels=email.gmail_labels or [],
         attachments=[
-            {"filename": item.filename, "mime_type": item.mime_type, "size_bytes": item.size_bytes}
+            {
+                "id": item.id, "filename": item.filename, "mime_type": item.mime_type,
+                "size_bytes": item.size_bytes, "is_inline": item.is_inline,
+            }
             for item in email.attachments
         ],
         summary=latest.summary if latest else None,
@@ -223,3 +234,38 @@ def get_email(email_id: int, db: Session = Depends(get_db)) -> EmailDetailRespon
             for item in history
         ],
     )
+
+
+@router.get(
+    "/{email_id}/attachments/{attachment_id}",
+    summary="Open or download an attachment (fetched from Gmail on demand)",
+    response_class=Response,
+)
+def get_attachment(email_id: int, attachment_id: int, download: bool = False, db: Session = Depends(get_db)) -> Response:
+    attachment = db.get(Attachment, attachment_id)
+    if attachment is None or attachment.email_id != email_id:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    email = db.scalar(select(Email).where(Email.id == email_id).options(selectinload(Email.attachments)))
+    try:
+        content = fetch_attachment(email, attachment)
+    except GmailAuthenticationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HttpError as exc:
+        raise HTTPException(status_code=502, detail="Gmail could not return this attachment. Try again later.") from exc
+
+    media_type = (attachment.mime_type or "application/octet-stream").split(";")[0].strip().lower()
+    inline = not download and media_type in SAFE_INLINE_TYPES
+    filename = attachment.filename or "attachment"
+    ascii_name = re.sub(r'[^A-Za-z0-9._ -]', "_", filename) or "attachment"
+    headers = {
+        "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{ascii_name}"; filename*=UTF-8''{quote(filename)}',
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=300",
+    }
+    if inline and media_type != "application/pdf":
+        # Images and text open in a sandbox with no scripts. PDFs use the
+        # browser's own viewer, which a sandbox would block.
+        headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+    return Response(content=content, media_type=media_type if inline else "application/octet-stream", headers=headers)

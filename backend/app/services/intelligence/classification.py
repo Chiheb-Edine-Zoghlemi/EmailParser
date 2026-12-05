@@ -1,7 +1,7 @@
 import json
 import logging
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -9,11 +9,9 @@ from app.database.session import SessionLocal
 from app.models import (
     Classification,
     Email,
-    Entity,
     KnowledgeHistory,
     UserRule,
 )
-from app.models.models import email_entities
 from app.schemas.ai import EmailExtraction, EmailExtractionBatch
 from app.services.ai.gemini import GeminiClient
 from app.services.intelligence.email_text import compact_email_text
@@ -27,12 +25,7 @@ from app.services.knowledge.labels import (
     list_concepts,
     record_labels,
 )
-from app.services.knowledge.resolver import (
-    ConceptProposal,
-    KnowledgeResolver,
-    ResolutionOutcome,
-    normalize_concept,
-)
+from app.services.knowledge.resolver import normalize_concept
 from app.services.runtime_settings import get_ai_batch_size
 
 logger = logging.getLogger(__name__)
@@ -69,13 +62,12 @@ class EmailClassifier:
     Category, document type, and keywords are saved exactly as extracted and
     then mapped onto the Knowledge Center's concepts (see
     ``app.services.knowledge.labels``). Entities are still matched against
-    known entities with the knowledge resolver.
+    entities go through the same raw-label mapping.
     """
 
-    def __init__(self, gemini: GeminiClient | None = None, resolver: KnowledgeResolver | None = None) -> None:
+    def __init__(self, gemini: GeminiClient | None = None) -> None:
         self.settings = get_settings()
         self.gemini = gemini or GeminiClient()
-        self.resolver = resolver or KnowledgeResolver(self.gemini)
 
     def classify(self, db: Session, email: Email) -> Classification:
         return self.classify_batch(db, [email])[email.id]
@@ -110,8 +102,6 @@ class EmailClassifier:
             if len(extracted_by_id) != len(response.results) or set(extracted_by_id) != expected_ids:
                 raise ValueError("Gemini did not return exactly one analysis result for every email in the batch.")
 
-            entity_requests = [(email, self._entity_proposals(extracted_by_id[email.id])) for email in ai_emails]
-            outcomes_by_email = self.resolver.resolve_many_batch(db, entity_requests)
             for email in ai_emails:
                 results[email.id] = self._persist(
                     db,
@@ -119,26 +109,12 @@ class EmailClassifier:
                     extracted_by_id[email.id],
                     source="ai",
                     model=self.settings.gemini_model or "configured-model",
-                    entity_outcomes=outcomes_by_email.get(email.id, []),
                 )
 
         # Map the raw labels onto Knowledge Center concepts. Labels that match
         # nothing yet stay visible as new discoveries until they are organized.
         apply_labels(db, LABEL_TYPES, [email.id for email in emails])
         return results
-
-    @staticmethod
-    def _entity_proposals(extraction: EmailExtraction) -> list[ConceptProposal]:
-        return [
-            ConceptProposal(
-                concept_type="entity",
-                name=entity.name,
-                confidence=entity.confidence,
-                description=entity.description,
-                entity_type=entity.entity_type,
-            )
-            for entity in extraction.entities
-        ]
 
     def _classification_prompt(self, db: Session, emails: list[Email]) -> str:
         categories = [concept_name(item) for item in list_concepts(db, "main_category")] or None
@@ -286,7 +262,6 @@ class EmailClassifier:
             extracted_data=original.extracted_data,
         )
         db.add(copied)
-        email.entities = list(source.entities)
         labels = {label_type: [item.name for item in source.extracted_labels if item.label_type == label_type] for label_type in LABEL_TYPES}
         record_labels(
             db,
@@ -294,14 +269,10 @@ class EmailClassifier:
             category=(labels["main_category"] or [original.main_category])[0],
             document_type=(labels["document_type"] or [original.document_type])[0],
             keywords=labels["keyword"],
+            entities=[(item.name, item.entity_type, item.is_sender) for item in source.extracted_labels if item.label_type == "entity"],
         )
         email.ai_processed_hash = email.content_hash
         db.flush()
-        _mark_sender_entities(db, email.id, set(db.scalars(
-            select(email_entities.c.entity_id).where(
-                email_entities.c.email_id == source.id, email_entities.c.is_primary.is_(True)
-            )
-        )))
         return copied
 
     def _persist(
@@ -311,10 +282,7 @@ class EmailClassifier:
         extraction: EmailExtraction,
         source: str,
         model: str,
-        entity_outcomes: list[ResolutionOutcome] | None = None,
     ) -> Classification:
-        email.entities.clear()
-        sender_entity_ids: set[int] = set()
         if source == "user_rule":
             # A rule names its concepts explicitly, so make sure they exist and
             # keep them out of AI reorganization.
@@ -323,28 +291,18 @@ class EmailClassifier:
                 self._ensure_rule_concept(db, "document_type", extraction.document_type)
             for keyword in extraction.keywords:
                 self._ensure_rule_concept(db, "keyword", keyword)
-            sender_entity_ids = self._apply_explicit_rule_entities(db, email, extraction)
-        else:
-            by_key = {
-                normalize_concept(item.candidate_name): item
-                for item in entity_outcomes or []
-                if item.concept_type == "entity"
-            }
             for entity in extraction.entities:
-                outcome = by_key.get(normalize_concept(entity.name))
-                if outcome and outcome.concept_id:
-                    concept = db.get(Entity, outcome.concept_id)
-                    if concept and concept not in email.entities:
-                        email.entities.append(concept)
-                    if concept and entity.role == "sender":
-                        sender_entity_ids.add(concept.id)
+                self._ensure_rule_concept(db, "entity", entity.name, entity_type=entity.entity_type)
 
+        # Raw labels only; apply_labels links categories, keywords, and
+        # entities once the whole batch is saved.
         record_labels(
             db,
             email,
             category=extraction.main_category,
             document_type=extraction.document_type,
             keywords=extraction.keywords,
+            entities=[(entity.name, entity.entity_type, entity.role == "sender") for entity in extraction.entities],
         )
         classification = Classification(
             email=email,
@@ -367,14 +325,15 @@ class EmailClassifier:
         db.add(classification)
         email.ai_processed_hash = email.content_hash
         db.flush()
-        _mark_sender_entities(db, email.id, sender_entity_ids)
         return classification
 
     @staticmethod
-    def _ensure_rule_concept(db: Session, label_type: str, name: str):
+    def _ensure_rule_concept(db: Session, label_type: str, name: str, entity_type: str | None = None):
         concept = find_concept(db, label_type, name)
         if concept is None and normalize_concept(name):
-            concept = create_concept(db, label_type, name, description="Created from an explicit user rule.", user_defined=True)
+            concept = create_concept(
+                db, label_type, name, description="Created from an explicit user rule.", user_defined=True, entity_type=entity_type,
+            )
             db.add(
                 KnowledgeHistory(
                     concept_type=label_type,
@@ -385,37 +344,6 @@ class EmailClassifier:
                 )
             )
         return concept
-
-    @staticmethod
-    def _apply_explicit_rule_entities(db: Session, email: Email, extraction: EmailExtraction) -> set[int]:
-        sender_ids: set[int] = set()
-        for entity in extraction.entities:
-            normalized = normalize_concept(entity.name)
-            concept = db.scalar(select(Entity).where(Entity.normalized_name == normalized).limit(1))
-            if concept is None:
-                concept = Entity(
-                    name=entity.name,
-                    normalized_name=normalized,
-                    entity_type=entity.entity_type,
-                    description=entity.description,
-                )
-                db.add(concept)
-                db.flush()
-            if concept not in email.entities:
-                email.entities.append(concept)
-            if entity.role == "sender":
-                sender_ids.add(concept.id)
-        return sender_ids
-
-
-def _mark_sender_entities(db: Session, email_id: int, entity_ids: set[int]) -> None:
-    """Flag the entities that sent this email (the rest are only mentioned)."""
-    if entity_ids:
-        db.execute(
-            update(email_entities)
-            .where(email_entities.c.email_id == email_id, email_entities.c.entity_id.in_(entity_ids))
-            .values(is_primary=True)
-        )
 
 
 def _pending_conditions() -> list:

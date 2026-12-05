@@ -1,7 +1,7 @@
 from typing import Literal
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, true
 from sqlalchemy.orm import Session, aliased
 
 from app.database.session import get_db
@@ -25,8 +25,10 @@ def _latest_classifications():
 @router.get("/{kind}", response_model=ExplorerResponse, summary="Summarize archive categories, keywords, or documents")
 def get_explorer(
     kind: Literal["categories", "keywords", "documents"],
+    account_id: int | None = None,
     db: Session = Depends(get_db),
 ) -> ExplorerResponse:
+    in_account = (Email.account_id == account_id) if account_id is not None else true()
     unread_count = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
 
     if kind == "categories":
@@ -39,7 +41,7 @@ def get_explorer(
             .select_from(Email)
             .join(latest_ids, latest_ids.c.email_id == Email.id)
             .join(latest, latest.id == latest_ids.c.latest_id)
-            .where(latest.main_category.is_not(None), latest.main_category != "")
+            .where(latest.main_category.is_not(None), latest.main_category != "", in_account)
             .group_by(latest.main_category)
             .order_by(func.count(Email.id).desc(), latest.main_category.asc())
         ).all()
@@ -52,6 +54,7 @@ def get_explorer(
             .select_from(Keyword)
             .join(email_keywords, email_keywords.c.keyword_id == Keyword.id)
             .join(Email, Email.id == email_keywords.c.email_id)
+            .where(in_account)
             .group_by(Keyword.id, Keyword.keyword)
             .order_by(func.count(Email.id).desc(), Keyword.keyword.asc())
         ).all()
@@ -67,7 +70,7 @@ def get_explorer(
             .select_from(Email)
             .join(latest_ids, latest_ids.c.email_id == Email.id)
             .join(latest, latest.id == latest_ids.c.latest_id)
-            .where(Email.has_attachments.is_(True), latest.document_type.is_not(None), latest.document_type != "")
+            .where(Email.has_attachments.is_(True), latest.document_type.is_not(None), latest.document_type != "", in_account)
             .group_by(latest.document_type)
             .order_by(func.count(Email.id).desc(), latest.document_type.asc())
         ).all()

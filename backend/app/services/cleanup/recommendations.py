@@ -43,8 +43,9 @@ def scan_archive_promotions(db: Session) -> int:
         .order_by(Email.sender_email.asc(), Email.received_at.desc())
         .execution_options(yield_per=500)
     )
-    grouped: dict[str, list[Email]] = defaultdict(list)
-    sender_names: dict[str, str] = {}
+    # One group per mailbox and sender, so archiving uses the right account.
+    grouped: dict[tuple[int | None, str], list[Email]] = defaultdict(list)
+    sender_names: dict[tuple[int | None, str], str] = {}
     for email, classification in rows:
         labels = {str(label).upper() for label in (email.gmail_labels or [])}
         if "CATEGORY_PROMOTIONS" not in labels or is_protected_email(classification):
@@ -52,17 +53,17 @@ def scan_archive_promotions(db: Session) -> int:
         sender_key = (email.sender_email or "").strip().casefold()
         if not sender_key:
             continue
-        grouped[sender_key].append(email)
-        sender_names.setdefault(sender_key, (email.sender_name or email.sender_email).strip())
+        grouped[(email.account_id, sender_key)].append(email)
+        sender_names.setdefault((email.account_id, sender_key), (email.sender_name or email.sender_email).strip())
 
-    existing_names = set(db.scalars(select(CleanupProposal.group_name)))
+    existing_names = set(db.execute(select(CleanupProposal.account_id, CleanupProposal.group_name)).tuples())
     created = 0
-    for sender_email, emails in grouped.items():
+    for (account_id, sender_email), emails in grouped.items():
         if len(emails) < MIN_GROUP_SIZE:
             continue
-        display_name = sender_names[sender_email]
+        display_name = sender_names[(account_id, sender_email)]
         group_name = f"{display_name} · Promotions"
-        if group_name in existing_names:
+        if (account_id, group_name) in existing_names:
             continue
         proposal = CleanupProposal(
             group_name=group_name,
@@ -73,10 +74,11 @@ def scan_archive_promotions(db: Session) -> int:
             recommended_action="archive",
             confidence=None,
             status="proposed",
+            account_id=account_id,
             emails=emails,
         )
         db.add(proposal)
-        existing_names.add(group_name)
+        existing_names.add((account_id, group_name))
         created += 1
     if created:
         db.commit()

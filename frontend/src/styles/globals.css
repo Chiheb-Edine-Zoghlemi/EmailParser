@@ -778,3 +778,30 @@ button.knowledge-label-chip:hover { border-color: var(--line-strong); background
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* ==========================================================================
+   Accounts, attachments, entity types
+   ========================================================================== */
+.account-select { width: 220px; max-width: 40vw; height: 34px !important; }
+.account-list { display: grid; margin: 16px 0 0; padding: 0; overflow: hidden; list-style: none; border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.account-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 14px; background: var(--surface); }
+.account-row + .account-row { border-top: 1px solid var(--line); }
+.account-avatar { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; color: var(--ink-soft); border-radius: 50%; background: var(--surface-hover); font-size: var(--text-sm); font-weight: 650; }
+.account-copy { display: flex; min-width: 180px; flex: 1; flex-direction: column; gap: 2px; }
+.account-copy b { color: var(--ink); font-size: var(--text-sm); font-weight: 600; overflow-wrap: anywhere; }
+.account-copy small { color: var(--muted); font-size: var(--text-xs); }
+.account-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.account-actions .button { min-height: 32px; }
+.account-paused { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
+.account-remove:hover { color: var(--rose) !important; background: var(--rose-soft) !important; }
+.knowledge-type-chip { padding: 1px 8px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; font-size: var(--text-2xs); text-transform: capitalize; }
+.email-attachments > div { flex-wrap: wrap; }
+.email-attachments > div > span { display: flex; min-width: 160px; flex: 1; flex-direction: column; gap: 2px; color: var(--ink); font-weight: 550; overflow-wrap: anywhere; }
+.email-attachments > div > span small { color: var(--muted); font-size: var(--text-xs); font-weight: 400; }
+.email-attachments > div > svg { flex: 0 0 auto; color: var(--muted); }
+.email-attachments .button { min-height: 30px; padding: 0 10px; font-size: var(--text-xs); }
+.email-attachments-note { color: var(--muted); font-size: var(--text-xs); }
+@media (max-width: 760px) {
+  .account-select { width: 150px; }
+  .account-actions { width: 100%; }
+}

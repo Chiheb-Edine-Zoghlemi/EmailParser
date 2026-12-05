@@ -59,6 +59,17 @@ class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class GmailAccount(Base, TimestampMixin):
+    """A connected Gmail mailbox. Its import state is the SyncState row with the same id."""
+
+    __tablename__ = "gmail_accounts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False)
+    # OAuth token file, relative to the project root unless absolute.
+    token_file: Mapped[str] = mapped_column(String(500), nullable=False)
+
+
 class MailThread(Base, TimestampMixin):
     __tablename__ = "threads"
 
@@ -93,6 +104,8 @@ class Email(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     gmail_id: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    # Removing an account removes its emails (and, through cascades, their analysis).
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     thread_id: Mapped[int | None] = mapped_column(ForeignKey("threads.id", ondelete="SET NULL"))
     sender_id: Mapped[int | None] = mapped_column(ForeignKey("senders.id", ondelete="SET NULL"), index=True)
     sender_email: Mapped[str] = mapped_column(String(320), default="", nullable=False, index=True)
@@ -179,6 +192,8 @@ class Entity(Base, TimestampMixin):
     normalized_name: Mapped[str] = mapped_column(String(220), unique=True, index=True)
     entity_type: Mapped[str] = mapped_column(String(40), default="company", nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    # Created or edited by the user: AI organization keeps it and never renames it.
+    user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     # AI recap of why the user gets these emails, saved until new emails arrive.
     recap: Mapped[str | None] = mapped_column(Text)
     recap_reasons: Mapped[list[dict] | None] = mapped_column(JSON)
@@ -223,10 +238,13 @@ class ExtractedLabel(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     email_id: Mapped[int] = mapped_column(ForeignKey("emails.id", ondelete="CASCADE"), index=True)
-    # Uses the same values as ConceptAlias.concept_type: main_category, keyword, document_type.
+    # Uses the same values as ConceptAlias.concept_type: main_category, keyword, document_type, entity.
     label_type: Mapped[str] = mapped_column(String(40), nullable=False)
     name: Mapped[str] = mapped_column(String(220), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    # Entities only: company, person, ... as extracted, and whether it sent the email.
+    entity_type: Mapped[str | None] = mapped_column(String(40))
+    is_sender: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     email: Mapped["Email"] = relationship(back_populates="extracted_labels")
 
 
@@ -239,6 +257,8 @@ class Attachment(Base, TimestampMixin):
     filename: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     mime_type: Mapped[str | None] = mapped_column(String(200))
     size_bytes: Mapped[int | None] = mapped_column(Integer)
+    # Image shown inside the email body (logo, signature), not a real file.
+    is_inline: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     email: Mapped["Email"] = relationship(back_populates="attachments")
 
 
@@ -330,6 +350,8 @@ class CleanupProposal(Base, TimestampMixin):
     recommended_action: Mapped[str] = mapped_column(String(40), default="review", nullable=False)
     confidence: Mapped[float | None] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(32), default="proposed", nullable=False, index=True)
+    # Each group belongs to one mailbox, so archiving uses that account's access.
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     emails: Mapped[list["Email"]] = relationship(secondary=cleanup_proposal_emails)
 
 
@@ -358,6 +380,8 @@ class UserRule(Base, TimestampMixin):
 
 
 class SyncState(Base):
+    """Import progress for one Gmail account; ``id`` equals ``GmailAccount.id``."""
+
     __tablename__ = "sync_state"
 
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -13,9 +13,11 @@ const sections = [
   { id: 'categories', label: 'Categories', singular: 'category', plural: 'categories', icon: Layers3, filter: 'category' },
   { id: 'keywords', label: 'Keywords', singular: 'keyword', plural: 'keywords', icon: Tags, filter: 'keyword' },
   { id: 'documents', label: 'Document types', singular: 'document type', plural: 'document types', icon: FileType2, filter: 'document_type' },
+  { id: 'entities', label: 'Entities', singular: 'entity', plural: 'entities', icon: Users, filter: 'entity' },
 ] as const satisfies readonly { id: KnowledgeSectionId; label: string; singular: string; plural: string; icon: typeof Layers3; filter: string }[]
 
 const DISCOVERY_PAGE = 40
+const ENTITY_TYPES = ['company', 'brand', 'organization', 'service', 'government', 'person', 'other'] as const
 const LABEL_PREVIEW = 8
 
 type Editor =
@@ -76,6 +78,7 @@ export function KnowledgePage() {
   const [deleteTarget, setDeleteTarget] = useState<KnowledgeConcept | null>(null)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
+  const [entityType, setEntityType] = useState('company')
   const [notice, setNotice] = useState('')
 
   const summary = useQuery({ queryKey: ['knowledge-summary'], queryFn: ({ signal }) => api.knowledgeSummary(signal), enabled: !demoMode })
@@ -107,8 +110,8 @@ export function KnowledgePage() {
   const saveConcept = useMutation({
     mutationFn: ({ target, value, detail }: { target: Editor; value: string; detail: string }) =>
       target.mode === 'edit'
-        ? api.updateKnowledgeConcept(activeId, target.concept.id, { name: value, description: detail || null })
-        : api.createKnowledgeConcept(activeId, { name: value, description: detail || null }),
+        ? api.updateKnowledgeConcept(activeId, target.concept.id, { name: value, description: detail || null, entity_type: activeId === 'entities' ? entityType : null })
+        : api.createKnowledgeConcept(activeId, { name: value, description: detail || null, entity_type: activeId === 'entities' ? entityType : null }),
     onSuccess: (concept, variables) => {
       setNotice(`${variables.target.mode === 'edit' ? 'Updated' : 'Added'} “${concept.name}”.`)
       setEditor(null)
@@ -163,6 +166,7 @@ export function KnowledgePage() {
     setNotice('')
     setName(target.mode === 'edit' ? target.concept.name : target.mode === 'from-label' ? target.label.name : '')
     setDescription(target.mode === 'edit' ? target.concept.description ?? '' : '')
+    setEntityType(target.mode === 'edit' ? target.concept.entity_type ?? 'other' : 'company')
     setEditor(target)
     saveConcept.reset()
     assign.reset()
@@ -180,8 +184,9 @@ export function KnowledgePage() {
 
   function startFullOrganize() {
     const labelCount = sectionData.data?.label_count ?? 0
-    const confirmed = window.confirm(
-      `Organize all ${labelCount.toLocaleString()} ${section.singular} labels with Gemini? It groups them into a short list of ${section.plural}, merges duplicates, and updates every email. ${section.label} you created or edited and labels you assigned stay as they are.`,
+    const confirmed = window.confirm(activeId === 'entities'
+      ? `Organize all ${labelCount.toLocaleString()} entity names with Gemini? It merges different spellings of the same company, brand, or person (for example Amazon.de and Amazon EU into Amazon) and updates every email. Different entities are never grouped together. Entities you created or edited stay as they are.`
+      : `Organize all ${labelCount.toLocaleString()} ${section.singular} labels with Gemini? It groups them into a short list of ${section.plural}, merges duplicates, and updates every email. ${section.label} you created or edited and labels you assigned stay as they are.`,
     )
     if (confirmed) organize.mutate('full')
   }
@@ -224,7 +229,7 @@ export function KnowledgePage() {
         {sections.map((item, index) => {
           const Icon = item.icon
           const selected = item.id === activeId
-          const count = item.id === 'categories' ? totals?.category_count : item.id === 'keywords' ? totals?.keyword_count : totals?.document_type_count
+          const count = item.id === 'categories' ? totals?.category_count : item.id === 'keywords' ? totals?.keyword_count : item.id === 'entities' ? totals?.entity_count : totals?.document_type_count
           return (
             <button key={item.id} id={`knowledge-tab-${item.id}`} type="button" role="tab" aria-selected={selected} aria-controls="knowledge-tabpanel" tabIndex={selected ? 0 : -1} className={`knowledge-tab ${selected ? 'knowledge-tab-active' : ''}`} onClick={() => selectTab(item.id)} onKeyDown={(event) => onTabKeyDown(event, index)}>
               <Icon size={15} />{item.label}<span>{count?.toLocaleString() ?? '—'}</span>
@@ -306,9 +311,9 @@ export function KnowledgePage() {
                 return (
                   <article key={concept.id} className="knowledge-concept-card">
                     <div className="knowledge-concept-head">
-                      <div><h3>{concept.name}</h3>{concept.user_defined && <span className="knowledge-owner-chip" title="Created or edited by you. AI organization keeps it.">Yours</span>}</div>
+                      <div><h3>{concept.name}</h3>{concept.entity_type && <span className="knowledge-type-chip">{concept.entity_type}</span>}{concept.user_defined && <span className="knowledge-owner-chip" title="Created or edited by you. AI organization keeps it.">Yours</span>}</div>
                       {concept.email_count > 0
-                        ? <Link className="knowledge-usage-link" to={`/emails?${section.filter}=${encodeURIComponent(concept.name)}`}>{emails(concept.email_count)} <ArrowUpRight size={12} /></Link>
+                        ? <Link className="knowledge-usage-link" to={activeId === 'entities' ? `/entities/${concept.id}` : `/emails?${section.filter}=${encodeURIComponent(concept.name)}`}>{emails(concept.email_count)} <ArrowUpRight size={12} /></Link>
                         : <span className="knowledge-usage-link knowledge-usage-empty">No emails</span>}
                     </div>
                     {concept.description && <p className="knowledge-concept-description">{concept.description}</p>}
@@ -342,7 +347,8 @@ export function KnowledgePage() {
           <form onSubmit={submitEditor}>
             <Typography as="h2" type="h4">{editorTitle}</Typography>
             {editor?.mode === 'from-label' && <p className="knowledge-dialog-hint">The label “{editor.label.name}” and its {emails(editor.label.email_count)} move into this new {section.singular}. Change the name if you like.</p>}
-            <label className="knowledge-editor-field"><span>Name</span><Input autoFocus value={name} maxLength={activeId === 'documents' ? 120 : 100} onChange={(event) => setName(event.target.value)} placeholder={`Enter ${section.singular}`} color="primary" required /></label>
+            <label className="knowledge-editor-field"><span>Name</span><Input autoFocus value={name} maxLength={activeId === 'entities' ? 200 : activeId === 'documents' ? 120 : 100} onChange={(event) => setName(event.target.value)} placeholder={`Enter ${section.singular}`} color="primary" required /></label>
+            {activeId === 'entities' && editor?.mode !== 'from-label' && <label className="knowledge-editor-field"><span>Type</span><MaterialSelect value={entityType} onValueChange={setEntityType} ariaLabel="Entity type" className="email-filter-select" options={ENTITY_TYPES.map((type) => ({ value: type, label: type.charAt(0).toUpperCase() + type.slice(1) }))} /></label>}
             {editor?.mode !== 'from-label' && <label className="knowledge-editor-field"><span>Description <small>optional</small></span><Textarea value={description} maxLength={1000} onChange={(event) => setDescription(event.target.value)} placeholder="Add a note to help future classification" color="primary" /></label>}
             {editorError && <div className="inline-error" role="alert">{editorError}</div>}
             <div className="knowledge-dialog-actions"><Button type="button" variant="outline" color="secondary" onClick={() => setEditor(null)}>Cancel</Button><Button type="submit" color="primary" disabled={saveConcept.isPending || assign.isPending || !name.trim()}>{saveConcept.isPending || assign.isPending ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{editor?.mode === 'edit' ? 'Save changes' : `Add ${section.singular}`}</Button></div>

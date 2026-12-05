@@ -2,9 +2,18 @@ import { Button } from '@material-tailwind/react'
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { File, ImageOff, Images, LoaderCircle, MailOpen, Paperclip, ShieldCheck, UsersRound, X } from 'lucide-react'
-import { api } from '../../services/api'
+import { Download, ExternalLink, File, ImageOff, Images, LoaderCircle, MailOpen, Paperclip, ShieldCheck, UsersRound, X } from 'lucide-react'
+import { api, attachmentUrl } from '../../services/api'
 import type { EmailListItem } from '../../types/dashboard'
+
+/** Opened in a new tab; everything else downloads. Matches the backend's safe list. */
+const PREVIEWABLE = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain'])
+
+function fileSize(bytes: number | null) {
+  if (!bytes) return 'Size unknown'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
 
 export function formatDate(value: string | null) {
   if (!value) return 'Date unavailable'
@@ -88,6 +97,8 @@ export function EmailDetailPanel({ emailId, onClose }: { emailId: number; onClos
   const bodyHtml = detail.data?.body_html ?? ''
   const remoteImages = useMemo(() => hasRemoteImages(bodyHtml), [bodyHtml])
   const documentHtml = useMemo(() => emailHtmlDocument(bodyHtml, showImages), [bodyHtml, showImages])
+  // Images shown inside the body are not files; list only real attachments.
+  const files = (detail.data?.attachments ?? []).filter((item) => !item.is_inline)
 
   return (
     <div className="email-detail-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
@@ -110,7 +121,14 @@ export function EmailDetailPanel({ emailId, onClose }: { emailId: number; onClos
               <Button type="button" className="button button-secondary" onClick={() => setShowImages((value) => !value)}>{showImages ? 'Hide images' : 'Show images'}</Button>
             </div>}
             {detail.data.body_html ? <iframe key={showImages ? 'images' : 'no-images'} className="email-body-frame" title="Email message content" sandbox="" referrerPolicy="no-referrer" srcDoc={documentHtml} /> : <article className="email-body">{detail.data.body_text || 'No message body was stored for this email.'}</article>}
-            {detail.data.attachments.length > 0 && <section className="email-attachments"><h3><Paperclip size={14} /> Attachments</h3>{detail.data.attachments.map((item, index) => <div key={`${item.filename}-${index}`}><File size={14} /><span>{item.filename || 'Unnamed attachment'}</span><small>{item.mime_type || 'File'}{item.size_bytes ? ` · ${Math.ceil(item.size_bytes / 1024)} KB` : ''}</small></div>)}</section>}
+            {files.length > 0 && <section className="email-attachments"><h3><Paperclip size={14} /> {files.length === 1 ? 'Attachment' : `${files.length} attachments`}</h3>{files.map((item) => (
+              <div key={item.id}>
+                <File size={16} />
+                <span>{item.filename || 'Unnamed attachment'}<small>{fileSize(item.size_bytes)}{item.mime_type ? ` · ${item.mime_type}` : ''}</small></span>
+                {PREVIEWABLE.has((item.mime_type ?? '').toLowerCase()) && <a className="button button-secondary" href={attachmentUrl(detail.data.id, item.id)} target="_blank" rel="noopener noreferrer"><ExternalLink size={13} /> Open</a>}
+                <a className="button button-secondary" href={attachmentUrl(detail.data.id, item.id, true)} download={item.filename || true}><Download size={13} /> Download</a>
+              </div>
+            ))}<small className="email-attachments-note">Files are fetched from Gmail when you open them; they are not stored in the archive.</small></section>}
             {detail.data.classification_history.length > 0 && <details className="email-history"><summary>Classification history ({detail.data.classification_history.length})</summary>{detail.data.classification_history.map((item) => <div key={item.id}><b>{item.main_category || 'Unclassified'}</b><time>{formatDate(item.created_at)}</time><span>Importance {item.importance_score} · urgency {item.urgency_score}{item.ai_model ? ` · ${item.ai_model}` : ''}</span></div>)}</details>}
             <div className="email-detail-privacy"><ShieldCheck size={14} /> Message content stays sandboxed and remote images load only when you ask. Sender icons still load from the sender’s website. Opening the email makes no Gmail changes.</div>
           </>

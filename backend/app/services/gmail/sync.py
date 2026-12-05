@@ -65,10 +65,11 @@ def _execute(request):
             time.sleep(delay)
 
 
-def _sync_state(db: Session) -> SyncState:
-    state = db.get(SyncState, 1)
+def _sync_state(db: Session, account_id: int) -> SyncState:
+    """Import state of one account (SyncState.id equals the account id)."""
+    state = db.get(SyncState, account_id)
     if state is None:
-        state = SyncState(id=1, status="disconnected")
+        state = SyncState(id=account_id, status="disconnected")
         db.add(state)
         db.flush()
     return state
@@ -82,7 +83,7 @@ def _utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
-def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None) -> None:
+def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None, account_id: int | None = None) -> None:
     if "SPAM" in parsed.gmail_labels or "TRASH" in parsed.gmail_labels:
         existing = db.scalar(select(Email).where(Email.gmail_id == parsed.gmail_id))
         if existing:
@@ -114,6 +115,8 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
         db.add(email)
 
     email.thread = thread
+    if account_id is not None:
+        email.account_id = account_id
     email.sender = sender
     email.sender_id = sender.id if sender else None
     email.sender_email = parsed.sender_email
@@ -126,7 +129,8 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
     email.snippet = parsed.snippet
     email.is_read = parsed.is_read
     email.is_in_inbox = parsed.is_in_inbox
-    email.has_attachments = bool(parsed.attachments)
+    # Only real files count; images shown inside the body do not.
+    email.has_attachments = any(not attachment.is_inline for attachment in parsed.attachments)
     email.gmail_labels = parsed.gmail_labels
     email.content_hash = parsed.content_hash
     if generation:
@@ -153,18 +157,20 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
                 filename=attachment.filename,
                 mime_type=attachment.mime_type,
                 size_bytes=attachment.size_bytes,
+                is_inline=attachment.is_inline,
             )
         )
 
 
 class GmailSyncService:
-    def __init__(self, gmail=None) -> None:
+    def __init__(self, gmail=None, account_id: int = 1) -> None:
         self.gmail = gmail
+        self.account_id = account_id
         self.batch_size = max(1, min(get_settings().email_batch_size, 500))
 
     def _client(self):
         if self.gmail is None:
-            self.gmail = gmail_client()
+            self.gmail = gmail_client(self.account_id)
         return self.gmail
 
     def run(
@@ -178,7 +184,7 @@ class GmailSyncService:
         if continue_sync:
             job_runner.set_progress(job_id, message="Continuing from the last saved Gmail batch")
         with SessionLocal() as db:
-            state = _sync_state(db)
+            state = _sync_state(db, self.account_id)
             should_resume_full = bool(state.full_sync_generation)
             has_history = bool(state.history_id)
             db.commit()
@@ -197,7 +203,7 @@ class GmailSyncService:
                 self._full_sync(job_id, gmail, reset=True, on_batch_complete=on_batch_complete)
         except Exception:
             with SessionLocal() as db:
-                state = _sync_state(db)
+                state = _sync_state(db, self.account_id)
                 state.status = "sync_incomplete"
                 db.commit()
             raise
@@ -210,7 +216,7 @@ class GmailSyncService:
         on_batch_complete: BatchCompleteCallback | None = None,
     ) -> None:
         with SessionLocal() as db:
-            state = _sync_state(db)
+            state = _sync_state(db, self.account_id)
             if reset:
                 state.full_sync_generation = None
                 state.full_sync_page_token = None
@@ -274,9 +280,9 @@ class GmailSyncService:
 
                 next_token = response.get("nextPageToken")
                 with SessionLocal() as db:
-                    state = _sync_state(db)
+                    state = _sync_state(db, self.account_id)
                     for detail in details:
-                        _upsert_message(db, parse_gmail_message(detail), generation)
+                        _upsert_message(db, parse_gmail_message(detail), generation, self.account_id)
                     for gmail_id in deleted_ids:
                         existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
                         if existing:
@@ -306,10 +312,12 @@ class GmailSyncService:
                 page_token = next_token
 
             with SessionLocal() as db:
-                state = _sync_state(db)
+                state = _sync_state(db, self.account_id)
+                # Only this account's emails: other mailboxes are untouched.
                 db.execute(
                     delete(Email).where(
-                        or_(Email.sync_generation.is_(None), Email.sync_generation != generation)
+                        Email.account_id == self.account_id,
+                        or_(Email.sync_generation.is_(None), Email.sync_generation != generation),
                     )
                 )
                 state.history_id = state.full_sync_base_history_id
@@ -322,7 +330,7 @@ class GmailSyncService:
             job_runner.set_progress(job_id, message=f"Synced {estimate:,} emails")
         except Exception:
             with SessionLocal() as db:
-                state = _sync_state(db)
+                state = _sync_state(db, self.account_id)
                 state.status = "sync_incomplete"
                 db.commit()
             raise
@@ -334,7 +342,7 @@ class GmailSyncService:
         on_batch_complete: BatchCompleteCallback | None = None,
     ) -> None:
         with SessionLocal() as db:
-            state = _sync_state(db)
+            state = _sync_state(db, self.account_id)
             start_history_id = state.incremental_sync_start_history_id or state.history_id
             account_email = state.account_email
             if not start_history_id:
@@ -394,12 +402,12 @@ class GmailSyncService:
             next_token = response.get("nextPageToken")
             with SessionLocal() as db:
                 for detail in details:
-                    _upsert_message(db, parse_gmail_message(detail))
+                    _upsert_message(db, parse_gmail_message(detail), account_id=self.account_id)
                 for gmail_id in deleted_ids | missing_ids:
                     existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
                     if existing:
                         db.delete(existing)
-                state = _sync_state(db)
+                state = _sync_state(db, self.account_id)
                 state.incremental_sync_latest_history_id = latest_history_id
                 if failed:
                     # Retry this same History API page after successful rows have

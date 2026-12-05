@@ -73,6 +73,20 @@ class GmailStatusResponse(BaseModel):
 class StartSyncRequest(BaseModel):
     full_resync: bool = False
     continue_sync: bool = False
+    # Empty: import every signed-in account, one after another.
+    account_id: int | None = None
+
+
+class AccountResponse(BaseModel):
+    id: int
+    email: str
+    signed_in: bool
+    status: str
+    last_successful_sync_at: datetime | None = None
+    resume_available: bool = False
+    email_count: int = 0
+    unread_count: int = 0
+    created_at: datetime | None = None
 
 
 class KnowledgeCandidateResponse(BaseModel):
@@ -106,6 +120,8 @@ class KnowledgeConceptResponse(BaseModel):
     description: str | None = None
     email_count: int = 0
     user_defined: bool = False
+    # Entities only: company, person, ...
+    entity_type: str | None = None
 
 
 class KnowledgeLabelItem(BaseModel):
@@ -137,11 +153,13 @@ class AssignLabelResponse(BaseModel):
 class KnowledgeConceptCreate(BaseModel):
     name: str = Field(min_length=1, max_length=220)
     description: str | None = Field(default=None, max_length=1000)
+    entity_type: str | None = Field(default=None, max_length=40)
 
 
 class KnowledgeConceptUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=220)
     description: str | None = Field(default=None, max_length=1000)
+    entity_type: str | None = Field(default=None, max_length=40)
 
 
 class FeedbackResponse(BaseModel):

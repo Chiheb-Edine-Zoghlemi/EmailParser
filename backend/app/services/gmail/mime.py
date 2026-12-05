@@ -39,6 +39,8 @@ class ParsedAttachment:
     mime_type: str | None
     size_bytes: int | None
     gmail_attachment_id: str | None
+    # Images shown inside the email body (logos, signatures), not real files.
+    is_inline: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,12 +112,14 @@ def _collect_parts(
         except (ValueError, base64.binascii.Error):
             pass
     if filename:
+        disposition = headers.get("content-disposition", "").strip().casefold()
         attachments.append(
             ParsedAttachment(
                 filename=filename,
                 mime_type=part.get("mimeType"),
                 size_bytes=body.get("size"),
                 gmail_attachment_id=body.get("attachmentId"),
+                is_inline=mime_type.startswith("image/") and (bool(content_id) or disposition.startswith("inline")),
             )
         )
         return

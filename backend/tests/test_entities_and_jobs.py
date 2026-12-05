@@ -159,20 +159,6 @@ class ExtractionGemini:
         ))])
 
 
-class EntityResolver:
-    """Links every proposed entity to an existing entity of the same name."""
-
-    def resolve_many_batch(self, db, requests):
-        from app.services.knowledge.resolver import ResolutionOutcome
-        outcomes = {}
-        for email, proposals in requests:
-            outcomes[email.id] = [
-                ResolutionOutcome("entity", p.name, p.name, db.scalar(select(Entity.id).where(Entity.name == p.name)), 1.0, "existing")
-                for p in proposals
-            ]
-        return outcomes
-
-
 def test_analysis_marks_the_sending_entity(session_factory):
     with session_factory() as db:
         db.add_all([
@@ -187,7 +173,7 @@ def test_analysis_marks_the_sending_entity(session_factory):
             ExtractedEntity(name="Hotel Avenida", entity_type="organization", role="mentioned", confidence=0.9),
         ])
         gemini.email_id = email.id
-        EmailClassifier(gemini=gemini, resolver=EntityResolver()).classify(db, email)
+        EmailClassifier(gemini=gemini).classify(db, email)
         db.commit()
 
         roles = {

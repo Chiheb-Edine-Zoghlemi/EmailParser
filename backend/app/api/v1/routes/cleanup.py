@@ -18,7 +18,7 @@ from app.schemas.cleanup import (
     CleanupScanResponse,
 )
 from app.services.cleanup.recommendations import MIN_AGE_DAYS, is_protected_email, scan_archive_promotions
-from app.services.gmail.auth import GmailAuthenticationError, GMAIL_MODIFY_SCOPE, gmail_client, load_credentials
+from app.services.gmail.auth import GmailAuthenticationError, GMAIL_MODIFY_SCOPE, build_client, load_credentials
 
 router = APIRouter(prefix="/cleanup", tags=["cleanup"])
 
@@ -50,10 +50,12 @@ def _proposal_item(proposal: CleanupProposal) -> CleanupProposalItem:
 
 
 @router.get("/proposals", response_model=CleanupProposalList, summary="List pending local cleanup recommendations")
-def list_proposals(db: Session = Depends(get_db)) -> CleanupProposalList:
+def list_proposals(account_id: int | None = None, db: Session = Depends(get_db)) -> CleanupProposalList:
+    query = select(CleanupProposalModel).where(CleanupProposalModel.status.in_(("proposed", "awaiting_review")))
+    if account_id is not None:
+        query = query.where(CleanupProposalModel.account_id == account_id)
     proposals = db.scalars(
-        select(CleanupProposalModel)
-        .where(CleanupProposalModel.status.in_(("proposed", "awaiting_review")))
+        query
         .options(selectinload(CleanupProposalModel.emails).selectinload(Email.classifications))
         .order_by(CleanupProposalModel.created_at.desc())
     ).all()
@@ -105,10 +107,12 @@ def archive_proposal(proposal_id: int, db: Session = Depends(get_db)) -> Cleanup
     if proposal.recommended_action != "archive":
         raise HTTPException(status_code=409, detail="This recommendation does not support archive actions")
     try:
-        credentials = load_credentials()
+        if proposal.account_id is None:
+            raise GmailAuthenticationError("This group has no Gmail account. Run a new cleanup scan.")
+        credentials = load_credentials(proposal.account_id)
         if not credentials.has_scopes([GMAIL_MODIFY_SCOPE]):
-            raise GmailAuthenticationError("Reconnect Gmail to grant archive access before approving this action.")
-        gmail = gmail_client()
+            raise GmailAuthenticationError("Reconnect this account to grant archive access before approving this action.")
+        gmail = build_client(credentials)
     except GmailAuthenticationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
