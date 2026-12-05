@@ -4,7 +4,6 @@ import { Menu, Moon, Sun, Monitor, Search, CheckCircle2, X } from 'lucide-react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Sidebar } from './Sidebar'
-import { MaterialSelect } from '../ui/MaterialSelect'
 import { api, setAccountScope, type SyncRequestOptions } from '../../services/api'
 import { demoDashboard } from '../../services/demo'
 import { useTheme, type ThemeChoice } from '../../context/ThemeProvider'
@@ -148,7 +147,7 @@ export function AppShell() {
 
   return (
     <div className="app-shell">
-      <Sidebar counts={counts} status={workspaceStatus} mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} />
+      <Sidebar counts={counts} status={workspaceStatus} accounts={accounts} accountId={accountId} onChooseAccount={chooseAccount} mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} />
       <div className="main-column">
         <header className="topbar">
           <Button className="icon-button mobile-menu" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu size={20} /></Button>
@@ -157,15 +156,6 @@ export function AppShell() {
             <Input aria-label="Search all emails" placeholder="Search emails by subject, sender, or text" value={archiveQuery} onChange={(event) => setArchiveQuery(event.target.value)} />
             {archiveQuery && <button type="button" className="search-clear" aria-label="Clear search" onClick={() => setArchiveQuery('')}><X size={14} /></button>}
           </form>
-          {accounts.length > 1 && (
-            <MaterialSelect
-              ariaLabel="Account"
-              value={accountId ? String(accountId) : ''}
-              onValueChange={(value) => chooseAccount(value ? Number(value) : null)}
-              className="account-select"
-              options={[{ value: '', label: 'All accounts' }, ...accounts.map((account) => ({ value: String(account.id), label: account.email }))]}
-            />
-          )}
           <div className="theme-switch" role="radiogroup" aria-label="Color theme">
             {themeOptions.map(({ value, label, Icon }) => (
               <button key={value} type="button" role="radio" aria-checked={theme === value} aria-label={label} title={label} className={theme === value ? 'theme-switch-active' : ''} onClick={() => setTheme(value)}>

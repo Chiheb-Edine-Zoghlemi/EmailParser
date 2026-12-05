@@ -72,9 +72,12 @@ class GmailAccount(Base, TimestampMixin):
 
 class MailThread(Base, TimestampMixin):
     __tablename__ = "threads"
+    # Gmail thread ids are only unique within one mailbox.
+    __table_args__ = (Index("uq_threads_account_thread", "account_id", "gmail_thread_id", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    gmail_thread_id: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
+    gmail_thread_id: Mapped[str] = mapped_column(String(160), index=True)
     subject: Mapped[str | None] = mapped_column(String(998))
     message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     first_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -100,10 +103,12 @@ class Email(Base, TimestampMixin):
         Index("ix_emails_received_at", "received_at"),
         Index("ix_emails_thread_id", "thread_id"),
         Index("ix_emails_content_hash", "content_hash"),
+        # Gmail message ids are only unique within one mailbox.
+        Index("uq_emails_account_gmail", "account_id", "gmail_id", unique=True),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    gmail_id: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    gmail_id: Mapped[str] = mapped_column(String(160), index=True)
     # Removing an account removes its emails (and, through cascades, their analysis).
     account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     thread_id: Mapped[int | None] = mapped_column(ForeignKey("threads.id", ondelete="SET NULL"))

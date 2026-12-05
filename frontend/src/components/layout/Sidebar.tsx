@@ -1,7 +1,7 @@
 import { Button } from '@material-tailwind/react'
 import { ArrowRight, LoaderCircle, Mail, ShieldCheck, X } from 'lucide-react'
 import { Link, NavLink } from 'react-router-dom'
-import type { JobSummary } from '../../types/dashboard'
+import type { AccountSummary, JobSummary } from '../../types/dashboard'
 import { navigationGroups, type NavigationItem } from './navigation'
 
 type Counts = Record<NonNullable<NavigationItem['countKey']>, number>
@@ -16,6 +16,9 @@ export interface WorkspaceStatus {
 interface SidebarProps {
   counts: Counts
   status: WorkspaceStatus
+  accounts: AccountSummary[]
+  accountId: number | null
+  onChooseAccount: (accountId: number | null) => void
   mobileOpen: boolean
   onClose: () => void
 }
@@ -76,7 +79,33 @@ function StatusCard({ status, onNavigate }: { status: WorkspaceStatus; onNavigat
   )
 }
 
-export function Sidebar({ counts, status, mobileOpen, onClose }: SidebarProps) {
+/** Choose which mailbox every page shows. */
+function AccountSwitcher({ accounts, accountId, onChoose }: { accounts: AccountSummary[]; accountId: number | null; onChoose: (accountId: number | null) => void }) {
+  const total = accounts.reduce((sum, account) => sum + account.email_count, 0)
+  const options = [
+    { id: null, label: 'All accounts', detail: total, initial: '∗' },
+    ...accounts.map((account) => ({ id: account.id, label: account.email, detail: account.email_count, initial: account.email.charAt(0).toUpperCase() })),
+  ]
+  return (
+    <div className="nav-group">
+      <div className="nav-label">Accounts</div>
+      <div className="account-switcher" role="radiogroup" aria-label="Show emails from">
+        {options.map((option) => {
+          const selected = option.id === accountId
+          return (
+            <button key={option.id ?? 'all'} type="button" role="radio" aria-checked={selected} className={`account-option ${selected ? 'account-option-active' : ''}`} onClick={() => onChoose(option.id)} title={option.label}>
+              <span className="account-option-avatar" aria-hidden="true">{option.initial}</span>
+              <span className="account-option-label">{option.label}</span>
+              <span className="nav-count">{option.detail.toLocaleString()}</span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+export function Sidebar({ counts, status, accounts, accountId, onChooseAccount, mobileOpen, onClose }: SidebarProps) {
   return (
     <>
       {mobileOpen && <Button className="sidebar-backdrop" aria-label="Close navigation" onClick={onClose} />}
@@ -88,6 +117,7 @@ export function Sidebar({ counts, status, mobileOpen, onClose }: SidebarProps) {
         </div>
 
         <nav className="nav-groups">
+          {accounts.length > 0 && <AccountSwitcher accounts={accounts} accountId={accountId} onChoose={(id) => { onChooseAccount(id); onClose() }} />}
           {navigationGroups.map((group) => (
             <div className="nav-group" key={group.label}>
               <div className="nav-label">{group.label}</div>

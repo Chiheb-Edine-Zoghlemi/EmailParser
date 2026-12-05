@@ -75,6 +75,14 @@ def _sync_state(db: Session, account_id: int) -> SyncState:
     return state
 
 
+def _email_query(gmail_id: str, account_id: int | None):
+    """An email by Gmail id within one account (ids are unique per mailbox only)."""
+    query = select(Email).where(Email.gmail_id == gmail_id)
+    if account_id is not None:
+        query = query.where(Email.account_id == account_id)
+    return query
+
+
 def _utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -85,7 +93,7 @@ def _utc(value: datetime | None) -> datetime | None:
 
 def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None, account_id: int | None = None) -> None:
     if "SPAM" in parsed.gmail_labels or "TRASH" in parsed.gmail_labels:
-        existing = db.scalar(select(Email).where(Email.gmail_id == parsed.gmail_id))
+        existing = db.scalar(_email_query(parsed.gmail_id, account_id))
         if existing:
             db.delete(existing)
         return
@@ -102,16 +110,19 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
 
     thread = None
     if parsed.gmail_thread_id:
-        thread = db.scalar(select(MailThread).where(MailThread.gmail_thread_id == parsed.gmail_thread_id))
+        thread_query = select(MailThread).where(MailThread.gmail_thread_id == parsed.gmail_thread_id)
+        if account_id is not None:
+            thread_query = thread_query.where(MailThread.account_id == account_id)
+        thread = db.scalar(thread_query)
         if thread is None:
-            thread = MailThread(gmail_thread_id=parsed.gmail_thread_id, subject=parsed.subject, message_count=0)
+            thread = MailThread(gmail_thread_id=parsed.gmail_thread_id, account_id=account_id, subject=parsed.subject, message_count=0)
             db.add(thread)
             db.flush()
 
-    email = db.scalar(select(Email).where(Email.gmail_id == parsed.gmail_id))
+    email = db.scalar(_email_query(parsed.gmail_id, account_id))
     is_new = email is None
     if email is None:
-        email = Email(gmail_id=parsed.gmail_id, sender_email=parsed.sender_email)
+        email = Email(gmail_id=parsed.gmail_id, account_id=account_id, sender_email=parsed.sender_email)
         db.add(email)
 
     email.thread = thread
@@ -284,7 +295,7 @@ class GmailSyncService:
                     for detail in details:
                         _upsert_message(db, parse_gmail_message(detail), generation, self.account_id)
                     for gmail_id in deleted_ids:
-                        existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
+                        existing = db.scalar(_email_query(gmail_id, self.account_id))
                         if existing:
                             db.delete(existing)
                     # Keep the current page token if one or more message fetches
@@ -404,7 +415,7 @@ class GmailSyncService:
                 for detail in details:
                     _upsert_message(db, parse_gmail_message(detail), account_id=self.account_id)
                 for gmail_id in deleted_ids | missing_ids:
-                    existing = db.scalar(select(Email).where(Email.gmail_id == gmail_id))
+                    existing = db.scalar(_email_query(gmail_id, self.account_id))
                     if existing:
                         db.delete(existing)
                 state = _sync_state(db, self.account_id)

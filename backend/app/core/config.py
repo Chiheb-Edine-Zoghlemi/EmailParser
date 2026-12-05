@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # DNS-rebinding attacks from web pages that point their domain at 127.0.0.1.
     allowed_hosts: list[str] = ["127.0.0.1", "localhost", "[::1]"]
     serve_frontend: bool = True
+    # Apply database migrations on startup (creates a missing or deleted database).
+    auto_migrate: bool = True
     log_level: str = "INFO"
     gmail_credentials_file: str = "credentials/credentials.json"
     gmail_token_file: str = "credentials/token.json"

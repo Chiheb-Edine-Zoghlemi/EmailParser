@@ -2,6 +2,8 @@ import os
 
 # TestClient sends "Host: testserver"; allow it before the app reads settings.
 os.environ["ALLOWED_HOSTS"] = '["127.0.0.1", "localhost", "testserver"]'
+# Tests use in-memory databases; never migrate the real one on startup.
+os.environ["AUTO_MIGRATE"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient

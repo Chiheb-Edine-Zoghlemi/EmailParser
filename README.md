@@ -144,7 +144,10 @@ python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
 Add `--reload` to the `uvicorn` command to restart automatically on code changes.
-Migrations only need to be re-run after pulling new ones.
+The backend also applies migrations automatically when it starts, so a new or
+deleted database is created on the next start (empty, with the starter
+categories; connect and import your accounts again). Set `AUTO_MIGRATE=false`
+to run them only by hand.
 
 The API is at `http://127.0.0.1:8000/api/v1`, with interactive documentation at
 `http://127.0.0.1:8000/api/v1/docs`.

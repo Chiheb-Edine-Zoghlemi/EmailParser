@@ -271,3 +271,16 @@ def test_fetch_attachment_recovers_when_the_stored_id_is_stale():
     attachment = Attachment(id=7, filename="a.pdf", gmail_attachment_id="stale")
     email = SimpleNamespace(account_id=1, gmail_id="m1", attachments=[attachment])
     assert fetch_attachment(email, attachment, gmail=StaleAttachmentGmail()) == b"fresh bytes"
+
+
+def test_the_same_gmail_id_can_exist_in_two_accounts(session_factory, monkeypatch):
+    monkeypatch.setattr(sync_module, "SessionLocal", session_factory)
+    monkeypatch.setattr(job_runner, "set_progress", lambda *_args, **_kwargs: None)
+
+    sync_module.GmailSyncService(gmail=OnePageGmail(), account_id=1).run(job_id=1)
+    sync_module.GmailSyncService(gmail=OnePageGmail(), account_id=2).run(job_id=2)
+    sync_module.GmailSyncService(gmail=OnePageGmail(), account_id=1).run(job_id=3, force_full=True)
+
+    with session_factory() as db:
+        assert sorted((email.gmail_id, email.account_id) for email in db.scalars(select(Email))) == [("w1", 1), ("w1", 2)]
+        assert sorted(thread.account_id for thread in db.scalars(select(sync_module.MailThread))) == [1, 2]

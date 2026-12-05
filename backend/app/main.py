@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,7 +13,19 @@ from app.core.logging_config import configure_logging
 settings = get_settings()
 configure_logging()
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if settings.auto_migrate:
+        # A deleted or new database gets its tables before the first request.
+        from app.database.migrate import upgrade_database
+
+        upgrade_database()
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title=settings.app_name,
     description="Local-first email intelligence API for Gmail sync, classification, knowledge review, and archive search.",
     version="0.1.0",
