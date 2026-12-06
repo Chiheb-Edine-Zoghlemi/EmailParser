@@ -1,5 +1,6 @@
 import { Button, Input } from '@material-tailwind/react'
 import { MaterialSelect } from '../components/ui/MaterialSelect'
+import { MultiSelect } from '../components/ui/MultiSelect'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation, useSearchParams, useOutletContext } from 'react-router-dom'
@@ -17,13 +18,13 @@ export function EmailExplorerPage() {
   const priority = location.pathname === '/priority'
   const [query, setQuery] = useState(params.get('q') || '')
   const [sender, setSender] = useState(params.get('sender') || '')
-  const [category, setCategory] = useState(params.get('category') || '')
-  const [keyword, setKeyword] = useState(params.get('keyword') || '')
-  const [documentType, setDocumentType] = useState(params.get('document_type') || '')
+  const [category, setCategory] = useState<string[]>(params.getAll('category'))
+  const [keyword, setKeyword] = useState<string[]>(params.getAll('keyword'))
+  const [documentType, setDocumentType] = useState<string[]>(params.getAll('document_type'))
   const [unread, setUnread] = useState(params.get('unread') || '')
   const [attachmentFilter, setAttachmentFilter] = useState(params.get('has_attachments') || '')
   const [sort, setSort] = useState(params.get('sort') || (priority ? 'importance' : 'newest'))
-  const page = Number(params.get('page') || 1)
+  const page = Math.max(1, Math.floor(Number(params.get('page')) || 1))
   const [selectedEmail, setSelectedEmail] = useState<number | null>(() => Number(params.get('open')) || null)
   const entityId = Number(params.get('entity')) || null
   const entity = useQuery({
@@ -35,13 +36,17 @@ export function EmailExplorerPage() {
   useEffect(() => {
     setQuery(params.get('q') || '')
     setSender(params.get('sender') || '')
-    setCategory(params.get('category') || '')
-    setKeyword(params.get('keyword') || '')
-    setDocumentType(params.get('document_type') || '')
+    setCategory(params.getAll('category'))
+    setKeyword(params.getAll('keyword'))
+    setDocumentType(params.getAll('document_type'))
     setUnread(params.get('unread') || '')
     setAttachmentFilter(params.get('has_attachments') || '')
+    setSort(params.get('sort') || (priority ? 'importance' : 'newest'))
     setSelectedEmail(Number(params.get('open')) || null)
-  }, [params])
+  }, [params, priority])
+  // The pick lists offer the values the AI extracted from this account's emails.
+  const facets = useQuery({ queryKey: ['email-facets'], queryFn: ({ signal }) => api.emailFacets(signal), enabled: !demoMode, staleTime: 60_000 })
+  const facetOptions = (items: { name: string; email_count: number }[] | undefined) => (items ?? []).map((item) => ({ value: item.name, count: item.email_count }))
 
   function closeEmailDetails() {
     setSelectedEmail(null)
@@ -51,9 +56,9 @@ export function EmailExplorerPage() {
   const filters = {
     q: params.get('q') || undefined,
     sender: params.get('sender') || undefined,
-    category: params.get('category') || undefined,
-    keyword: params.get('keyword') || undefined,
-    document_type: params.get('document_type') || undefined,
+    category: params.getAll('category'),
+    keyword: params.getAll('keyword'),
+    document_type: params.getAll('document_type'),
     entity: entityId ?? undefined,
     unread: params.has('unread') ? params.get('unread') === 'true' : undefined,
     has_attachments: params.has('has_attachments') ? params.get('has_attachments') === 'true' : undefined,
@@ -69,21 +74,37 @@ export function EmailExplorerPage() {
     enabled: !demoMode,
   })
   const totalPages = Math.max(1, Math.ceil((results.data?.total || 0) / PAGE_SIZE))
+  useEffect(() => {
+    // Fewer results than before (new filters, cleanup): go to the last page that exists.
+    if (results.data && page > totalPages) setParams((old) => { const next = new URLSearchParams(old); if (totalPages > 1) next.set('page', String(totalPages)); else next.delete('page'); return next }, { replace: true })
+  }, [results.data, page, totalPages, setParams])
 
-  function submit(event: FormEvent) {
-    event.preventDefault()
+  function buildParams(changes: Partial<{ category: string[]; keyword: string[]; documentType: string[]; unread: string; attachments: string; sort: string }> = {}) {
     const next = new URLSearchParams()
     if (query.trim()) next.set('q', query.trim())
     if (sender.trim()) next.set('sender', sender.trim())
-    if (category.trim()) next.set('category', category.trim())
-    if (keyword.trim()) next.set('keyword', keyword.trim())
-    if (documentType.trim()) next.set('document_type', documentType.trim())
-    if (unread) next.set('unread', unread)
-    if (attachmentFilter) next.set('has_attachments', attachmentFilter)
-    if (sort !== (priority ? 'importance' : 'newest')) next.set('sort', sort)
+    for (const value of changes.category ?? category) next.append('category', value)
+    for (const value of changes.keyword ?? keyword) next.append('keyword', value)
+    for (const value of changes.documentType ?? documentType) next.append('document_type', value)
+    const read = changes.unread ?? unread
+    const attachments = changes.attachments ?? attachmentFilter
+    const order = changes.sort ?? sort
+    if (read) next.set('unread', read)
+    if (attachments) next.set('has_attachments', attachments)
+    if (order !== (priority ? 'importance' : 'newest')) next.set('sort', order)
     if (entityId) next.set('entity', String(entityId))
     if (needsAction) next.set('requires_action', 'true')
-    setParams(next)
+    return next
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    setParams(buildParams())
+  }
+
+  // Pick lists and selects apply at once; the text fields wait for Search.
+  function applyNow(changes: Parameters<typeof buildParams>[0]) {
+    setParams(buildParams(changes))
   }
 
   function clearParam(...keys: string[]) {
@@ -101,12 +122,12 @@ export function EmailExplorerPage() {
         <div className="email-query-field"><Search size={16} /><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search subject, sender, or message text" aria-label="Search emails" /><Button className="button button-primary" type="submit">Search</Button></div>
         <div className="email-filter-row">
           <Input value={sender} onChange={(event) => setSender(event.target.value)} placeholder="Sender" aria-label="Filter by sender" />
-          <Input value={category} onChange={(event) => setCategory(event.target.value)} placeholder="Category" aria-label="Filter by category" />
-          <Input value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="Keyword" aria-label="Filter by keyword" />
-          <Input value={documentType} onChange={(event) => setDocumentType(event.target.value)} placeholder="Document type" aria-label="Filter by document type" />
-          <MaterialSelect value={unread} onValueChange={setUnread} ariaLabel="Read status" className="email-filter-select" options={[{ value: '', label: 'Any read status' }, { value: 'true', label: 'Unread' }, { value: 'false', label: 'Read' }]} />
-          <MaterialSelect value={attachmentFilter} onValueChange={setAttachmentFilter} ariaLabel="Attachment filter" className="email-filter-select" options={[{ value: '', label: 'Any attachments' }, { value: 'true', label: 'Has attachments' }, { value: 'false', label: 'No attachments' }]} />
-          <MaterialSelect value={sort} onValueChange={setSort} ariaLabel="Sort emails" className="email-filter-select" options={[{ value: 'newest', label: 'Newest first' }, { value: 'oldest', label: 'Oldest first' }, { value: 'importance', label: 'Importance' }, { value: 'urgency', label: 'Urgency' }]} />
+          <MultiSelect placeholder="Any category" ariaLabel="Categories" options={facetOptions(facets.data?.categories)} loading={facets.isPending} value={category} onChange={(next) => applyNow({ category: next })} />
+          <MultiSelect placeholder="Any keyword" ariaLabel="Keywords" options={facetOptions(facets.data?.keywords)} loading={facets.isPending} value={keyword} onChange={(next) => applyNow({ keyword: next })} />
+          <MultiSelect placeholder="Any document type" ariaLabel="Document types" options={facetOptions(facets.data?.document_types)} loading={facets.isPending} value={documentType} onChange={(next) => applyNow({ documentType: next })} />
+          <MaterialSelect value={unread} onValueChange={(next) => applyNow({ unread: next })} ariaLabel="Read status" className="email-filter-select" options={[{ value: '', label: 'Any read status' }, { value: 'true', label: 'Unread' }, { value: 'false', label: 'Read' }]} />
+          <MaterialSelect value={attachmentFilter} onValueChange={(next) => applyNow({ attachments: next })} ariaLabel="Attachment filter" className="email-filter-select" options={[{ value: '', label: 'Any attachments' }, { value: 'true', label: 'Has attachments' }, { value: 'false', label: 'No attachments' }]} />
+          <MaterialSelect value={sort} onValueChange={(next) => applyNow({ sort: next })} ariaLabel="Sort emails" className="email-filter-select" options={[{ value: 'newest', label: 'Newest first' }, { value: 'oldest', label: 'Oldest first' }, { value: 'importance', label: 'Importance' }, { value: 'urgency', label: 'Urgency' }]} />
         </div>
       </form>}
       {!demoMode && entityId !== null && <div className="email-entity-filter" role="status">

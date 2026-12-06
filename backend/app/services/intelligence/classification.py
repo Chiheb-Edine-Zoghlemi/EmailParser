@@ -1,5 +1,6 @@
 import json
 import logging
+from itertools import groupby
 
 from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session
@@ -24,6 +25,8 @@ from app.services.knowledge.labels import (
     find_concept,
     list_concepts,
     record_labels,
+    replay_user_edits,
+    user_edits,
 )
 from app.services.knowledge.resolver import normalize_concept
 from app.services.runtime_settings import get_ai_batch_size
@@ -59,10 +62,12 @@ def _extracted_fields(extraction: EmailExtraction) -> dict:
 class EmailClassifier:
     """Analyze emails and store their raw labels for the Knowledge Center.
 
-    Category, document type, and keywords are saved exactly as extracted and
-    then mapped onto the Knowledge Center's concepts (see
-    ``app.services.knowledge.labels``). Entities are still matched against
-    entities go through the same raw-label mapping.
+    One Gemini request per batch returns, for every email, a category, a
+    document type, keywords, and entities. Each is saved exactly as extracted,
+    as its own raw label tagged with its kind, and then mapped onto the
+    concepts of that kind in the email's own account (see
+    ``app.services.knowledge.labels``). Labels no concept claims are the
+    account's new discoveries.
     """
 
     def __init__(self, gemini: GeminiClient | None = None) -> None:
@@ -78,6 +83,11 @@ class EmailClassifier:
 
         results: dict[int, Classification] = {}
         ai_emails: list[Email] = []
+        # Corrections the user made to the previous analysis survive a new one.
+        previous_edits = {
+            email.id: user_edits(max(email.classifications, key=lambda item: item.id))
+            for email in emails if email.classifications
+        }
         for email in emails:
             rule = self._matching_rule(db, email)
             if rule:
@@ -93,7 +103,7 @@ class EmailClassifier:
 
         if ai_emails:
             response = self.gemini.generate(
-                self._classification_prompt(db, ai_emails),
+                self._classification_prompt(db, ai_emails, ai_emails[0].account_id),
                 EmailExtractionBatch,
                 max_output_tokens=min(8192, max(4096, len(ai_emails) * 500)),
             )
@@ -111,14 +121,20 @@ class EmailClassifier:
                     model=self.settings.gemini_model or "configured-model",
                 )
 
+        for email in emails:
+            edits = previous_edits.get(email.id)
+            if edits and (edits["values"] or edits["labels"]) and email.id in results:
+                replay_user_edits(db, email, results[email.id], edits)
+        db.flush()
         # Map the raw labels onto Knowledge Center concepts. Labels that match
         # nothing yet stay visible as new discoveries until they are organized.
         apply_labels(db, LABEL_TYPES, [email.id for email in emails])
         return results
 
-    def _classification_prompt(self, db: Session, emails: list[Email]) -> str:
-        categories = [concept_name(item) for item in list_concepts(db, "main_category")] or None
-        document_types = [concept_name(item) for item in list_concepts(db, "document_type")] or None
+    def _classification_prompt(self, db: Session, emails: list[Email], account_id: int | None) -> str:
+        # The known lists come from the batch's own account (batches never mix accounts).
+        categories = [concept_name(item) for item in list_concepts(db, "main_category", account_id)] or None
+        document_types = [concept_name(item) for item in list_concepts(db, "document_type", account_id)] or None
         items = [{"email_id": email.id, "email": self._email_payload(email)} for email in emails]
         return (
             "Analyze every email in this batch independently. Return JSON with a results array; each result must contain "
@@ -230,10 +246,12 @@ class EmailClassifier:
     def _cached_classification(self, db: Session, email: Email) -> Classification | None:
         if not email.content_hash:
             return None
+        account = Email.account_id.is_(None) if email.account_id is None else Email.account_id == email.account_id
         source = db.scalar(
             select(Email)
             .where(
                 Email.id != email.id,
+                account,  # only reuse an analysis from the same mailbox
                 Email.content_hash == email.content_hash,
                 Email.ai_processed_hash == email.content_hash,
                 exists(select(Classification.id).where(Classification.email_id == Email.id)),
@@ -243,7 +261,7 @@ class EmailClassifier:
         )
         if not source or not source.classifications:
             return None
-        original = source.classifications[0]
+        original = max(source.classifications, key=lambda item: item.id)
         copied = Classification(
             email=email,
             main_category=original.main_category,
@@ -259,7 +277,7 @@ class EmailClassifier:
             recommendation=original.recommendation,
             ai_model=original.ai_model,
             prompt_version=original.prompt_version,
-            extracted_data=original.extracted_data,
+            extracted_data={key: value for key, value in (original.extracted_data or {}).items() if not key.startswith("_")},
         )
         db.add(copied)
         labels = {label_type: [item.name for item in source.extracted_labels if item.label_type == label_type] for label_type in LABEL_TYPES}
@@ -284,15 +302,16 @@ class EmailClassifier:
         model: str,
     ) -> Classification:
         if source == "user_rule":
-            # A rule names its concepts explicitly, so make sure they exist and
-            # keep them out of AI reorganization.
-            self._ensure_rule_concept(db, "main_category", extraction.main_category)
+            # A rule names its concepts explicitly, so make sure they exist in
+            # the email's account and keep them out of AI reorganization.
+            account_id = email.account_id
+            self._ensure_rule_concept(db, "main_category", extraction.main_category, account_id)
             if extraction.document_type:
-                self._ensure_rule_concept(db, "document_type", extraction.document_type)
+                self._ensure_rule_concept(db, "document_type", extraction.document_type, account_id)
             for keyword in extraction.keywords:
-                self._ensure_rule_concept(db, "keyword", keyword)
+                self._ensure_rule_concept(db, "keyword", keyword, account_id)
             for entity in extraction.entities:
-                self._ensure_rule_concept(db, "entity", entity.name, entity_type=entity.entity_type)
+                self._ensure_rule_concept(db, "entity", entity.name, account_id, entity_type=entity.entity_type)
 
         # Raw labels only; apply_labels links categories, keywords, and
         # entities once the whole batch is saved.
@@ -328,11 +347,12 @@ class EmailClassifier:
         return classification
 
     @staticmethod
-    def _ensure_rule_concept(db: Session, label_type: str, name: str, entity_type: str | None = None):
-        concept = find_concept(db, label_type, name)
+    def _ensure_rule_concept(db: Session, label_type: str, name: str, account_id: int | None, entity_type: str | None = None):
+        concept = find_concept(db, label_type, name, account_id)
         if concept is None and normalize_concept(name):
             concept = create_concept(
-                db, label_type, name, description="Created from an explicit user rule.", user_defined=True, entity_type=entity_type,
+                db, label_type, name, account_id=account_id, description="Created from an explicit user rule.",
+                user_defined=True, entity_type=entity_type,
             )
             db.add(
                 KnowledgeHistory(
@@ -354,8 +374,11 @@ def _pending_conditions() -> list:
     ]
 
 
-def pending_analysis_count(db: Session) -> int:
-    return int(db.scalar(select(func.count(Email.id)).where(*_pending_conditions())) or 0)
+def pending_analysis_count(db: Session, account_id: int | None = None) -> int:
+    conditions = _pending_conditions()
+    if account_id is not None:
+        conditions.append(Email.account_id == account_id)
+    return int(db.scalar(select(func.count(Email.id)).where(*conditions)) or 0)
 
 
 def classify_pending_emails(
@@ -373,11 +396,16 @@ def classify_pending_emails(
             if not gmail_ids:
                 return
             conditions.append(Email.gmail_id.in_(gmail_ids))
-        email_ids = list(
-            db.scalars(
-                select(Email.id).where(*conditions).order_by(Email.received_at.desc())
-            ).all()
-        )
+        # Grouped by account so every Gemini request (and its known-category
+        # list) covers a single mailbox.
+        rows = db.execute(
+            select(Email.id, Email.account_id).where(*conditions).order_by(Email.account_id, Email.received_at.desc())
+        ).all()
+    batches: list[list[int]] = []
+    for _account, ids in groupby(rows, key=lambda row: row[1]):
+        ids = [row[0] for row in ids]
+        batches.extend(ids[offset:offset + batch_size] for offset in range(0, len(ids), batch_size))
+    email_ids = [row[0] for row in rows]
     if append_progress:
         job_runner.set_progress(job_id, total_delta=len(email_ids), message=f"Analyzing {len(email_ids):,} pending emails")
     else:
@@ -387,11 +415,9 @@ def classify_pending_emails(
         return
 
     failed = 0
-    for offset in range(0, len(email_ids), batch_size):
+    for batch_number, batch_ids in enumerate(batches, start=1):
         # Finished batches are committed; a paused run resumes with what is still pending.
         job_runner.check_pause(job_id)
-        batch_ids = email_ids[offset:offset + batch_size]
-        batch_number = offset // batch_size + 1
         with SessionLocal() as db:
             emails = db.scalars(select(Email).where(Email.id.in_(batch_ids))).all()
             try:

@@ -1,4 +1,4 @@
-import { Select } from '@material-tailwind/react'
+import { ChevronDown } from 'lucide-react'
 
 export interface MaterialSelectOption {
   value: string
@@ -11,16 +11,22 @@ interface MaterialSelectProps {
   options: MaterialSelectOption[]
   ariaLabel: string
   className?: string
+  disabled?: boolean
 }
 
-export function MaterialSelect({ value, onValueChange, options, ariaLabel, className }: MaterialSelectProps) {
-  const currentLabel = options.find((option) => option.value === value)?.label ?? options[0]?.label ?? 'Choose an option'
+/**
+ * A styled native select. It is fully controlled (the Material Tailwind
+ * Select only reads its value once, so it had to be remounted on every
+ * change), keyboard and screen-reader friendly, and opens the phone's own
+ * picker on mobile.
+ */
+export function MaterialSelect({ value, onValueChange, options, ariaLabel, className, disabled }: MaterialSelectProps) {
   return (
-    <Select key={`${ariaLabel}:${value}`} value={value} onValueChange={onValueChange} color="primary" size="sm">
-      <Select.Trigger aria-label={ariaLabel} placeholder={currentLabel} className={className} />
-      <Select.List>
-        {options.map((option) => <Select.Option key={option.value || '__empty'} value={option.value}>{option.label}</Select.Option>)}
-      </Select.List>
-    </Select>
+    <span className={`native-select ${className ?? ''}`}>
+      <select value={value} onChange={(event) => onValueChange(event.target.value)} aria-label={ariaLabel} disabled={disabled}>
+        {options.map((option) => <option key={option.value || '__empty'} value={option.value}>{option.label}</option>)}
+      </select>
+      <ChevronDown size={14} aria-hidden="true" />
+    </span>
   )
 }

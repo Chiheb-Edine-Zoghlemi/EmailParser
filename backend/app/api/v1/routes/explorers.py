@@ -28,7 +28,7 @@ def get_explorer(
     account_id: int | None = None,
     db: Session = Depends(get_db),
 ) -> ExplorerResponse:
-    in_account = (Email.account_id == account_id) if account_id is not None else true()
+    in_account = ((Email.account_id == account_id) if account_id is not None else true()) & Email.is_trashed.is_(False)
     unread_count = func.coalesce(func.sum(case((Email.is_read.is_(False), 1), else_=0)), 0)
 
     if kind == "categories":

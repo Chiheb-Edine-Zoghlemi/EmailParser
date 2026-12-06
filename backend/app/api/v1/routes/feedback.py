@@ -1,45 +1,25 @@
-from datetime import UTC, datetime
-
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.models import Category, Classification, DocumentType, Email, Entity, ExtractedLabel, KnowledgeFeedback, KnowledgeHistory, Keyword
+from app.models import Classification, Email, KnowledgeFeedback, KnowledgeHistory
 from app.schemas.ai import EmailCorrection
 from app.schemas.dashboard import FeedbackResponse
-from app.services.knowledge.labels import apply_labels
+from app.services.knowledge.labels import (
+    USER_CORRECTION_MODEL,
+    apply_labels,
+    concept_name,
+    ensure_concept,
+    find_concept,
+    replace_label,
+    store_user_edits,
+    user_edits,
+)
 from app.services.knowledge.resolver import normalize_concept
 
 router = APIRouter(prefix="/emails", tags=["email feedback"])
 
-
-def _category(db: Session, name: str) -> Category:
-    normalized = normalize_concept(name)
-    category = db.scalar(
-        select(Category).where(Category.normalized_name == normalized, Category.parent_id.is_(None)).limit(1)
-    )
-    if category is None:
-        category = Category(
-            name=name,
-            normalized_name=normalized,
-            description="Created from an explicit user correction.",
-            parent_id=None,
-            category_type="main",
-            status="active",
-        )
-        db.add(category)
-        db.flush()
-        db.add(
-            KnowledgeHistory(
-                concept_type="main_category",
-                concept_id=category.id,
-                action="created_from_user_correction",
-                new_value=name,
-                reason="User corrected an email classification.",
-            )
-        )
-    return category
+LABEL_CORRECTIONS = {"main_category", "document_type", "keyword", "entity"}
 
 
 def _bool_value(value: str) -> bool:
@@ -51,112 +31,101 @@ def _bool_value(value: str) -> bool:
     raise HTTPException(status_code=422, detail="Boolean corrections must be true or false")
 
 
+def _score(value: str) -> int:
+    try:
+        score = int(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Importance and urgency scores must be integers from 0 to 100") from exc
+    if not 0 <= score <= 100:
+        raise HTTPException(status_code=422, detail="Importance and urgency scores must be integers from 0 to 100")
+    return score
+
+
+def _next_classification(email: Email) -> Classification:
+    """A copy of the latest analysis that records this correction (history stays intact)."""
+    latest = max(email.classifications, key=lambda item: item.id) if email.classifications else None
+    if latest is None:
+        return Classification(
+            email=email, main_category="Other", importance_score=0, urgency_score=0, confidence=1.0,
+            requires_action=False, requires_reply=False, reasoning="Started from the user's correction.",
+            recommendation="Review the corrected classification.", ai_model=USER_CORRECTION_MODEL,
+            prompt_version="feedback-v2", extracted_data={},
+        )
+    return Classification(
+        email=email,
+        main_category=latest.main_category,
+        document_type=latest.document_type,
+        importance_score=latest.importance_score,
+        urgency_score=latest.urgency_score,
+        confidence=1.0,
+        requires_action=latest.requires_action,
+        requires_reply=latest.requires_reply,
+        deadline=latest.deadline,
+        summary=latest.summary,
+        reasoning=latest.reasoning,
+        recommendation=latest.recommendation,
+        ai_model=USER_CORRECTION_MODEL,
+        prompt_version="feedback-v2",
+        extracted_data=dict(latest.extracted_data or {}),
+    )
+
+
 @router.post("/{email_id}/feedback", response_model=FeedbackResponse, status_code=201, summary="Record a user correction")
 def correct_email(
     email_id: int,
     correction: EmailCorrection,
     db: Session = Depends(get_db),
 ) -> FeedbackResponse:
+    """Correct one field of one email.
+
+    Category, document type, keyword, and entity corrections edit the email's
+    own raw labels and map them onto a concept of the email's account (created
+    as the user's own when missing), so later AI organization and analysis keep
+    them. Scores and flags are saved on a new analysis entry. Every correction
+    is also recorded so that a later reanalysis of the email replays it.
+    """
     email = db.get(Email, email_id)
     if not email:
         raise HTTPException(status_code=404, detail="Email not found")
 
-    latest = email.classifications[0] if email.classifications else None
     previous = correction.previous_value
     correction_type = correction.correction_type
-    value = correction.corrected_value.strip()
+    value = " ".join(correction.corrected_value.split())
+    updated = _next_classification(email)
+    edits = user_edits(updated)
 
-    if correction_type == "entity":
-        if previous:
-            old = normalize_concept(previous)
-            email.entities = [item for item in email.entities if normalize_concept(item.name) != old]
-        normalized = normalize_concept(value)
-        entity = db.scalar(select(Entity).where(Entity.normalized_name == normalized).limit(1))
-        if entity is None:
-            entity = Entity(name=value, normalized_name=normalized, entity_type="company")
-            db.add(entity)
-            db.flush()
-            db.add(KnowledgeHistory(concept_type="entity", concept_id=entity.id, action="created_from_user_correction", new_value=value, source_email_id=email.id))
-        if entity not in email.entities:
-            email.entities.append(entity)
-    elif correction_type == "keyword":
-        # Keywords come from the email's raw labels, so correct those; links
-        # are then rebuilt from them and survive later AI organization.
-        normalized = normalize_concept(value)
-        if not normalized:
-            raise HTTPException(status_code=422, detail="Enter a keyword containing letters or numbers")
-        old = normalize_concept(previous) if previous else None
-        for label in list(email.extracted_labels):
-            if label.label_type == "keyword" and label.normalized_name in {old, normalized}:
-                email.extracted_labels.remove(label)
-        db.flush()
-        email.extracted_labels.append(ExtractedLabel(label_type="keyword", name=value[:220], normalized_name=normalized[:240]))
-        keyword = db.scalar(select(Keyword).where(Keyword.normalized_keyword == normalized).limit(1))
-        if keyword is None:
-            keyword = Keyword(keyword=value, normalized_keyword=normalized, user_defined=True)
-            db.add(keyword)
-            db.flush()
-            db.add(KnowledgeHistory(concept_type="keyword", concept_id=keyword.id, action="created_from_user_correction", new_value=value, source_email_id=email.id))
-        db.flush()
-        apply_labels(db, ("keyword",), [email.id])
+    if correction_type in LABEL_CORRECTIONS:
+        if not normalize_concept(value):
+            raise HTTPException(status_code=422, detail="Enter a value containing letters or numbers")
+        existed = find_concept(db, correction_type, value, email.account_id) is not None
+        concept = ensure_concept(
+            db, correction_type, value, account_id=email.account_id, user_defined=True,
+            description="Created from an explicit user correction.",
+        )
+        if not existed:
+            db.add(KnowledgeHistory(
+                concept_type=correction_type, concept_id=concept.id, action="created_from_user_correction",
+                new_value=concept_name(concept), reason="User corrected an email.", source_email_id=email.id,
+            ))
+        entity_type = getattr(concept, "entity_type", None)
+        replace_label(db, email, correction_type, previous, value, entity_type=entity_type)
+        edits["labels"] = [
+            op for op in edits["labels"]
+            if not (op.get("type") == correction_type and normalize_concept(op.get("new") or "") == normalize_concept(previous or ""))
+        ] + [{"type": correction_type, "old": previous, "new": value, "entity_type": entity_type}]
+    elif correction_type in {"importance_score", "urgency_score"}:
+        setattr(updated, correction_type, _score(value))
+        edits["values"][correction_type] = getattr(updated, correction_type)
     else:
-        if latest:
-            updated = Classification(
-                email=email,
-                main_category=latest.main_category,
-                document_type=latest.document_type,
-                importance_score=latest.importance_score,
-                urgency_score=latest.urgency_score,
-                confidence=1.0,
-                requires_action=latest.requires_action,
-                requires_reply=latest.requires_reply,
-                deadline=latest.deadline,
-                summary=latest.summary,
-                reasoning=f"Updated by user correction: {correction.feedback or value}",
-                recommendation=latest.recommendation,
-                ai_model="user-correction",
-                prompt_version="feedback-v1",
-                extracted_data=latest.extracted_data,
-            )
-        else:
-            updated = Classification(
-                email=email,
-                main_category="OTHER",
-                importance_score=0,
-                urgency_score=0,
-                confidence=1.0,
-                requires_action=False,
-                requires_reply=False,
-                reasoning="Started from the user's correction.",
-                recommendation="Review the corrected classification.",
-                ai_model="user-correction",
-                prompt_version="feedback-v1",
-            )
+        setattr(updated, correction_type, _bool_value(value))
+        edits["values"][correction_type] = getattr(updated, correction_type)
 
-        if correction_type == "main_category":
-            category = _category(db, value)
-            updated.main_category = category.name
-            email.categories = [category]
-        elif correction_type == "document_type":
-            normalized = normalize_concept(value)
-            doc_type = db.scalar(select(DocumentType).where(DocumentType.normalized_name == normalized).limit(1))
-            if doc_type is None:
-                doc_type = DocumentType(name=value, normalized_name=normalized)
-                db.add(doc_type)
-                db.flush()
-                db.add(KnowledgeHistory(concept_type="document_type", concept_id=doc_type.id, action="created_from_user_correction", new_value=value, source_email_id=email.id))
-            updated.document_type = doc_type.name
-        elif correction_type in {"importance_score", "urgency_score"}:
-            try:
-                score = int(value)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail="Importance and urgency scores must be integers from 0 to 100") from exc
-            if not 0 <= score <= 100:
-                raise HTTPException(status_code=422, detail="Importance and urgency scores must be integers from 0 to 100")
-            setattr(updated, correction_type, score)
-        elif correction_type in {"requires_action", "requires_reply"}:
-            setattr(updated, correction_type, _bool_value(value))
-        db.add(updated)
+    updated.reasoning = f"Updated by user correction: {correction.feedback or value}"
+    store_user_edits(updated, edits)
+    db.add(updated)
+    db.flush()
+    # Rebuild this email's links from its (corrected) labels.
+    apply_labels(db, email_ids=[email.id])
 
     feedback = KnowledgeFeedback(
         email_id=email.id,

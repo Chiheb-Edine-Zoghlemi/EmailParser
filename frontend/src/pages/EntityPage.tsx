@@ -193,7 +193,7 @@ export function EntityPage() {
               <div><b>{dateOnly(entity.last_email_at)}</b><span>latest email</span></div>
             </div>
 
-            <RecapCard entity={entity} geminiReady={geminiReady} />
+            <RecapCard key={entity.id} entity={entity} geminiReady={geminiReady} />
 
             <div className="knowledge-tabs" role="tablist" aria-label="Entity views">
               {VIEWS.map((item, index) => (

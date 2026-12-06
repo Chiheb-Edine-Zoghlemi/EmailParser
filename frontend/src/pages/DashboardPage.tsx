@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Button } from '@material-tailwind/react'
 import { useQuery } from '@tanstack/react-query'
+import { LoadError } from '../components/ui/LoadError'
 import { Link, useOutletContext } from 'react-router-dom'
 import { Archive, ArrowRight, ArrowUpRight, CircleAlert, FileCheck2, Lightbulb, LoaderCircle, Mail, MailOpen, Paperclip, ShieldCheck, Sparkles, Zap } from 'lucide-react'
 import { DashboardSkeleton } from '../components/dashboard/DashboardSkeleton'
@@ -129,6 +130,7 @@ function EmailPreview({ title, subtitle, filters, viewAll, empty, score, onOpen 
         {(emails.data?.total ?? 0) > 0 && <Link className="subtle-link" to={viewAll}>View all {number(emails.data!.total)} <ArrowUpRight size={14} /></Link>}
       </div>
       {emails.isPending && !demoMode ? <div className="panel-empty"><LoaderCircle size={18} className="spin" /></div>
+        : emails.isError ? <LoadError compact what="these emails" error={emails.error} onRetry={() => void emails.refetch()} />
         : items.length === 0 ? <div className="panel-empty"><strong>{empty}</strong><span>{demoMode ? 'Sample data has no individual emails.' : 'Analyzed emails appear here.'}</span></div>
           : <ul className="preview-list">
             {items.map((email) => (
@@ -158,7 +160,8 @@ function TopEntities() {
   return (
     <section className="panel">
       <div className="panel-heading"><div><h2>Who emails you most</h2><p>Companies, people, and services by email count</p></div>{items.length > 0 && <Link className="subtle-link" to="/entities">All entities <ArrowUpRight size={14} /></Link>}</div>
-      {items.length === 0 ? <div className="panel-empty"><strong>No entities yet</strong><span>They appear once emails are analyzed.</span></div>
+      {entities.isError ? <LoadError compact what="entities" error={entities.error} onRetry={() => void entities.refetch()} />
+        : items.length === 0 ? <div className="panel-empty"><strong>No entities yet</strong><span>They appear once emails are analyzed.</span></div>
         : <ul className="entity-preview-list">
           {items.map((item) => {
             const Icon = entityTypeIcon(item.entity_type)
@@ -178,7 +181,7 @@ function TopEntities() {
 }
 
 export function DashboardPage() {
-  const { dashboard, data, demoMode, accounts, accountId } = useOutletContext<AppOutletContext>()
+  const { dashboard, data, demoMode } = useOutletContext<AppOutletContext>()
   const [openEmail, setOpenEmail] = useState<number | null>(null)
   const stats = data?.stats
 
@@ -200,7 +203,6 @@ export function DashboardPage() {
   const maxCategory = Math.max(1, ...categories.map((category) => category.total_emails))
   const lastImport = formatDate(data?.last_successful_sync_at)
   const analyzed = Math.max(0, stats.total_emails - stats.unclassified_emails)
-  const scope = accountId === null ? null : accounts.find((account) => account.id === accountId)
 
   return (
     <div className="dashboard-page">
@@ -209,7 +211,6 @@ export function DashboardPage() {
           <h1>{greeting()}</h1>
           <p className="page-subtitle">{hasArchive ? `${number(stats.total_emails)} emails${lastImport ? ` · last import ${lastImport}` : ''}` : 'Your private email archive, organized by AI.'}</p>
         </div>
-        {accounts.length > 0 && <span className="scope-chip" title="Change this in the sidebar"><span className="local-status-dot" /> {scope ? scope.email : accounts.length > 1 ? `All ${accounts.length} accounts` : accounts[0].email}</span>}
       </div>
 
       <NextStep />
@@ -248,21 +249,6 @@ export function DashboardPage() {
       </div>
 
       <div className="dashboard-columns dashboard-columns-3">
-        {accountId === null && accounts.length > 1 && (
-          <section className="panel">
-            <div className="panel-heading"><div><h2>Accounts</h2><p>Emails per connected mailbox</p></div><Link className="subtle-link" to="/settings">Manage <ArrowUpRight size={14} /></Link></div>
-            <ul className="account-summary-list">
-              {accounts.map((account) => (
-                <li key={account.id}>
-                  <span className="account-avatar" aria-hidden="true">{account.email.charAt(0).toUpperCase()}</span>
-                  <span className="account-summary-copy"><b>{account.email}</b><small>{account.last_successful_sync_at ? `Imported ${shortDate(account.last_successful_sync_at)}` : 'Not imported yet'}{account.resume_available ? ' · unfinished' : ''}</small></span>
-                  <span className="account-summary-count">{number(account.email_count)}{account.unread_count ? <small>{number(account.unread_count)} unread</small> : null}</span>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-
         <section className="panel">
           <div className="panel-heading"><div><h2>Analysis</h2><p>How much the AI has read</p></div><Link className="subtle-link" to="/settings">Settings <ArrowUpRight size={14} /></Link></div>
           <div className="coverage">

@@ -23,26 +23,36 @@ def _normalized_name(name: str) -> str:
     return " ".join(name.casefold().replace("_", " ").split())
 
 
-def seed_default_taxonomy(db: Session) -> None:
-    """Insert the starter taxonomy without overwriting user edits."""
+def _in_account(column, account_id: int | None):
+    return column.is_(None) if account_id is None else column == account_id
+
+
+def seed_default_taxonomy(db: Session, account_id: int | None = None) -> None:
+    """Give one account the starter categories and document types, keeping its own edits.
+
+    Every Gmail account has its own knowledge, so this runs when an account is
+    connected (and, for accounts connected earlier, in the migration that made
+    knowledge per account).
+    """
     for main_name in DEFAULT_CATEGORIES:
         normalized = _normalized_name(main_name)
-        parent = db.scalar(
-            select(Category).where(Category.parent_id.is_(None), Category.normalized_name == normalized)
+        exists = db.scalar(
+            select(Category.id).where(Category.normalized_name == normalized, _in_account(Category.account_id, account_id))
         )
-        if parent is None:
-            parent = Category(
+        if exists is None:
+            db.add(Category(
                 name=_display_name(main_name),
                 normalized_name=normalized,
                 description=f"{_display_name(main_name)} email",
                 category_type="main",
                 status="active",
-            )
-            db.add(parent)
-            db.flush()
+                account_id=account_id,
+            ))
     for name in DEFAULT_DOCUMENT_TYPES:
         normalized = _normalized_name(name)
-        exists = db.scalar(select(DocumentType.id).where(DocumentType.normalized_name == normalized))
+        exists = db.scalar(
+            select(DocumentType.id).where(DocumentType.normalized_name == normalized, _in_account(DocumentType.account_id, account_id))
+        )
         if exists is None:
-            db.add(DocumentType(name=_display_name(name), normalized_name=normalized))
+            db.add(DocumentType(name=_display_name(name), normalized_name=normalized, account_id=account_id))
     db.flush()

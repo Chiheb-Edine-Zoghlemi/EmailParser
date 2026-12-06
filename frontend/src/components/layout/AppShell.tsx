@@ -37,7 +37,7 @@ export function AppShell() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { theme, setTheme } = useTheme()
-  // The account filter applies to every page; null means all accounts.
+  // The account chosen in the sidebar applies to every page and is remembered.
   const [accountId, setAccountId] = useState<number | null>(() => {
     let saved: number | null = null
     try { saved = Number(window.localStorage.getItem(ACCOUNT_KEY)) || null } catch { saved = null }
@@ -45,10 +45,12 @@ export function AppShell() {
     return saved
   })
   function chooseAccount(next: number | null) {
+    if (next === accountId) return
     setAccountScope(next)
     setAccountId(next)
     try { window.localStorage.setItem(ACCOUNT_KEY, next ? String(next) : '') } catch { /* storage unavailable */ }
-    void queryClient.resetQueries()
+    // The account list itself is the same for every account.
+    void queryClient.resetQueries({ predicate: (query) => query.queryKey[0] !== 'accounts' })
   }
   useEffect(() => {
     setArchiveQuery(new URLSearchParams(location.search).get('q') || '')
@@ -68,10 +70,13 @@ export function AppShell() {
     refetchInterval: (query) => ['queued', 'running'].includes(query.state.data?.latest_job?.status ?? '') ? 2000 : false,
   })
   const accountsQuery = useQuery({ queryKey: ['accounts'], queryFn: ({ signal }) => api.accounts(signal), enabled: !demoMode })
-  const accounts = accountsQuery.data ?? []
+  const accounts = Array.isArray(accountsQuery.data) ? accountsQuery.data : []
   useEffect(() => {
-    // The chosen account was removed: go back to all accounts.
-    if (accountId !== null && accountsQuery.data && !accountsQuery.data.some((account) => account.id === accountId)) chooseAccount(null)
+    // Always show one account: the saved one, or the first when it was removed or never chosen.
+    const list = accountsQuery.data
+    if (!Array.isArray(list)) return
+    if (list.length === 0) { if (accountId !== null) chooseAccount(null); return }
+    if (accountId === null || !list.some((account) => account.id === accountId)) chooseAccount(list[0].id)
   }, [accountId, accountsQuery.data]) // eslint-disable-line react-hooks/exhaustive-deps
   const gmailStatusQuery = useQuery({
     queryKey: ['gmail-status'],
@@ -138,9 +143,15 @@ export function AppShell() {
     connected: demoMode || !!gmailStatus?.connected,
   }
 
+  // When a background job finishes, refresh what it may have changed, once.
+  const finishedJob = useRef<string | null>(null)
   useEffect(() => {
     if (latestJobId === undefined || ['queued', 'running'].includes(latestJobStatus ?? '')) return
-    for (const key of ['explorer', 'emails', 'email', 'knowledge-summary', 'knowledge-section', 'entities', 'entity', 'entity-candidates', 'accounts']) {
+    const marker = `${latestJobId}:${latestJobStatus}`
+    if (finishedJob.current === null) { finishedJob.current = marker; return } // first load: data is fresh
+    if (finishedJob.current === marker) return
+    finishedJob.current = marker
+    for (const key of ['explorer', 'emails', 'email', 'email-facets', 'knowledge-summary', 'knowledge-section', 'entities', 'entity', 'accounts', 'settings-status', 'cleanup-proposals', 'cleanup-emails', 'cleanup-hidden', 'cleanup-rules', 'cleanup-history']) {
       void queryClient.invalidateQueries({ queryKey: [key] })
     }
   }, [latestJobId, latestJobStatus, queryClient])

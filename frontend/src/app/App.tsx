@@ -15,15 +15,16 @@ export function App() {
     <Routes>
       <Route element={<AppShell />}>
         <Route index element={<DashboardPage />} />
-        <Route path="priority" element={<EmailExplorerPage />} />
-        <Route path="emails" element={<EmailExplorerPage />} />
-        <Route path="categories" element={<ArchiveExplorerPage />} />
-        <Route path="keywords" element={<ArchiveExplorerPage />} />
+        {/* Keyed so switching between the two starts with fresh filters. */}
+        <Route path="priority" element={<EmailExplorerPage key="priority" />} />
+        <Route path="emails" element={<EmailExplorerPage key="emails" />} />
+        <Route path="categories" element={<ArchiveExplorerPage key="categories" />} />
+        <Route path="keywords" element={<ArchiveExplorerPage key="keywords" />} />
         {/* Senders now live under each entity. */}
         <Route path="senders" element={<Navigate to="/entities" replace />} />
         <Route path="entities" element={<EntitiesPage />} />
         <Route path="entities/:entityId" element={<EntityPage />} />
-        <Route path="documents" element={<ArchiveExplorerPage />} />
+        <Route path="documents" element={<ArchiveExplorerPage key="documents" />} />
         <Route path="cleanup" element={<CleanupPage />} />
         <Route path="knowledge" element={<KnowledgePage />} />
         <Route path="settings" element={<SettingsPage />} />

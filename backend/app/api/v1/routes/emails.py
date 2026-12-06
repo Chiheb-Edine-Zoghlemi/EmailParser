@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.database.session import get_db
 from app.models import Attachment, Classification, Email, Entity, Keyword
-from app.schemas.dashboard import EmailDetailResponse, EmailListItem, EmailSearchResponse
+from app.models.models import email_keywords
+from app.schemas.dashboard import EmailDetailResponse, EmailFacetsResponse, EmailListItem, EmailSearchResponse, FacetItem
 from app.services.gmail.attachments import SAFE_INLINE_TYPES, fetch_attachment
 from app.services.gmail.auth import GmailAuthenticationError
 
@@ -26,12 +27,17 @@ def _latest_classification():
     return latest_ids, latest
 
 
+def _values(values: list[str] | None) -> list[str]:
+    """Distinct, trimmed, case-folded filter values (empty strings dropped)."""
+    return list(dict.fromkeys(value.strip().casefold() for value in values or [] if value and value.strip()))
+
+
 def _search_statement(
     q: str | None,
     sender: str | None,
-    category: str | None,
-    keyword: str | None,
-    document_type: str | None,
+    category: list[str] | None,
+    keyword: list[str] | None,
+    document_type: list[str] | None,
     entity: int | None,
     account_id: int | None,
     unread: bool | None,
@@ -71,17 +77,20 @@ def _search_statement(
     if sender:
         like = f"%{sender.strip()}%"
         statement = statement.where(or_(Email.sender_email.ilike(like), Email.sender_name.ilike(like)))
-    if category:
-        like = f"%{category.strip()}%"
-        statement = statement.where(latest.main_category.ilike(like))
-    if keyword:
-        statement = statement.where(Email.keywords.any(Keyword.keyword.ilike(f"%{keyword.strip()}%")))
-    if document_type:
-        statement = statement.where(latest.document_type.ilike(f"%{document_type.strip()}%"))
+    # Category, keyword, and document type are exact names picked from lists;
+    # several values of one filter match any of them ("Travel" never matches
+    # "Travel Insurance").
+    if categories := _values(category):
+        statement = statement.where(func.lower(latest.main_category).in_(categories))
+    if keywords := _values(keyword):
+        statement = statement.where(Email.keywords.any(func.lower(Keyword.keyword).in_(keywords)))
+    if document_types := _values(document_type):
+        statement = statement.where(func.lower(latest.document_type).in_(document_types))
     if entity is not None:
         statement = statement.where(Email.entities.any(Entity.id == entity))
     if account_id is not None:
         statement = statement.where(Email.account_id == account_id)
+    statement = statement.where(Email.is_trashed.is_(False))
     if unread is not None:
         statement = statement.where(Email.is_read.is_(not unread))
     if has_attachments is not None:
@@ -133,9 +142,9 @@ def _list_item(email: Email, classification: Classification | None) -> EmailList
 def search_emails(
     q: str | None = Query(default=None, max_length=200),
     sender: str | None = Query(default=None, max_length=320),
-    category: str | None = Query(default=None, max_length=100),
-    keyword: str | None = Query(default=None, max_length=100),
-    document_type: str | None = Query(default=None, max_length=120),
+    category: list[str] | None = Query(default=None, max_length=50, description="Exact category names; repeat for several"),
+    keyword: list[str] | None = Query(default=None, max_length=50, description="Exact keyword names; repeat for several"),
+    document_type: list[str] | None = Query(default=None, max_length=50, description="Exact document types; repeat for several"),
     entity: int | None = Query(default=None, ge=1),
     account_id: int | None = Query(default=None, ge=1),
     unread: bool | None = None,
@@ -174,6 +183,39 @@ def search_emails(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get("/facets", response_model=EmailFacetsResponse, summary="Categories, keywords, and document types used in one account")
+def email_facets(account_id: int | None = Query(default=None, ge=1), db: Session = Depends(get_db)) -> EmailFacetsResponse:
+    """The values the email filters can pick from, with their email counts."""
+    latest_ids, latest = _latest_classification()
+    in_account = ((Email.account_id == account_id) if account_id is not None else Email.id.is_not(None)) & Email.is_trashed.is_(False)
+
+    def latest_counts(column, *conditions) -> list[FacetItem]:
+        rows = db.execute(
+            select(column, func.count(Email.id))
+            .select_from(Email)
+            .join(latest_ids, latest_ids.c.email_id == Email.id)
+            .join(latest, latest.id == latest_ids.c.latest_id)
+            .where(column.is_not(None), column != "", in_account, *conditions)
+            .group_by(column)
+            .order_by(func.count(Email.id).desc(), column)
+        ).all()
+        return [FacetItem(name=name, email_count=count) for name, count in rows]
+
+    keyword_rows = db.execute(
+        select(Keyword.keyword, func.count(Email.id))
+        .join(email_keywords, email_keywords.c.keyword_id == Keyword.id)
+        .join(Email, Email.id == email_keywords.c.email_id)
+        .where(in_account)
+        .group_by(Keyword.id, Keyword.keyword)
+        .order_by(func.count(Email.id).desc(), Keyword.keyword)
+    ).all()
+    return EmailFacetsResponse(
+        categories=latest_counts(latest.main_category),
+        keywords=[FacetItem(name=name, email_count=count) for name, count in keyword_rows],
+        document_types=latest_counts(latest.document_type),
     )
 
 
@@ -260,7 +302,8 @@ def get_attachment(email_id: int, attachment_id: int, download: bool = False, db
     filename = attachment.filename or "attachment"
     ascii_name = re.sub(r'[^A-Za-z0-9._ -]', "_", filename) or "attachment"
     headers = {
-        "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{ascii_name}"; filename*=UTF-8''{quote(filename)}',
+        # RFC 6266: a plain ASCII fallback plus the exact UTF-8 name.
+        "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, max-age=300",
     }

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.database.session import SessionLocal
 from app.models import Email, GmailAccount, SyncState
+from app.services.knowledge.taxonomy import seed_default_taxonomy
 from app.services.gmail.auth import (
     authenticate_interactively,
     build_client,
@@ -59,6 +60,8 @@ def connect_account(_job_id: int, *, expected_account_id: int | None = None, all
             db.add(account)
             db.flush()
             account.token_file = new_token_file(account.id, first=first)
+            # Each mailbox starts with its own starter categories and document types.
+            seed_default_taxonomy(db, account.id)
         save_token(token_path_for(account), credentials)
         if allow_modifications:
             account.allow_modifications = True

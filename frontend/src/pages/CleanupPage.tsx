@@ -5,6 +5,7 @@ import { Button } from '@material-tailwind/react'
 import { AlertCircle, Archive, BellOff, CheckCircle2, ChevronDown, Clock3, EyeOff, History, LoaderCircle, MailCheck, MailX, MoreHorizontal, RefreshCw, Repeat, RotateCcw, ShieldCheck, Trash2, Undo2, X } from 'lucide-react'
 import { api } from '../services/api'
 import type { AppOutletContext } from '../types/appContext'
+import { LoadError } from '../components/ui/LoadError'
 import type { CleanupAction, CleanupProposal } from '../types/dashboard'
 
 const TABS = ['suggestions', 'rules', 'history', 'hidden'] as const
@@ -20,6 +21,7 @@ const RULE_ACTIONS: { value: CleanupAction; label: string }[] = [
 interface Notice {
   text: string
   batchId?: string | null
+  link?: string
   tone?: 'ok' | 'warn'
 }
 
@@ -42,7 +44,7 @@ function GroupReview({ proposal, onApply, busy }: { proposal: CleanupProposal; o
     setUnchecked((old) => { const next = new Set(old); if (next.has(id)) next.delete(id); else next.add(id); return next })
   }
   if (emails.isPending) return <div className="cleanup-review-state"><LoaderCircle size={16} className="spin" /> Loading emails…</div>
-  if (emails.isError) return <div className="inline-error" role="alert">{emails.error.message}</div>
+  if (emails.isError) return <LoadError compact what="these emails" error={emails.error} onRetry={() => void emails.refetch()} />
   return (
     <div className="cleanup-review">
       <div className="cleanup-review-toolbar">
@@ -71,7 +73,7 @@ function GroupReview({ proposal, onApply, busy }: { proposal: CleanupProposal; o
 }
 
 export function CleanupPage() {
-  const { demoMode, accounts } = useOutletContext<AppOutletContext>()
+  const { demoMode } = useOutletContext<AppOutletContext>()
   const queryClient = useQueryClient()
   const [params, setParams] = useSearchParams()
   const tab: Tab = (TABS as readonly string[]).includes(params.get('tab') ?? '') ? params.get('tab') as Tab : 'suggestions'
@@ -87,8 +89,8 @@ export function CleanupPage() {
   const hidden = useQuery({ queryKey: ['cleanup-hidden'], queryFn: ({ signal }) => api.cleanupDismissed(signal), enabled: !demoMode })
 
   const items = proposals.data?.items ?? []
-  const multipleAccounts = accounts.length > 1
-  const blockedAccounts = useMemo(() => [...new Set(items.filter((item) => !item.can_modify).map((item) => item.account_email).filter(Boolean))], [items])
+  // Every list here is the account chosen in the sidebar.
+  const actionsBlocked = useMemo(() => items.some((item) => !item.can_modify), [items])
   // Drop selections for groups that disappeared (acted on, snoozed, rescanned).
   useEffect(() => {
     setSelected((old) => {
@@ -127,9 +129,24 @@ export function CleanupPage() {
     if (!window.confirm(`${verb}: ${plural(total, 'email')} in ${plural(groups.length, 'group')}? You can undo each group from the History tab for 30 days.`)) return
     run.mutate(async () => {
       let done = 0
-      for (const group of groups) done += (await api.applyCleanup(group.id, action)).succeeded
+      let failed = 0
+      const errors: string[] = []
+      for (const group of groups) {
+        try {
+          const result = await api.applyCleanup(group.id, action)
+          done += result.succeeded
+          failed += result.failed
+        } catch (failure) {
+          // Keep going: one group failing must not hide what the others did.
+          errors.push(`${group.group_name}: ${failure instanceof Error ? failure.message : 'failed'}`)
+        }
+      }
       setSelected(new Set())
-      return { text: `${ACTION_LABELS[action]} ${plural(done, 'email')} in ${plural(groups.length, 'group')}. Undo any of them from History.` }
+      const problems = [failed ? `${plural(failed, 'email')} failed` : '', errors.length ? `${plural(errors.length, 'group')} could not be changed (${errors.join('; ')})` : ''].filter(Boolean).join('; ')
+      return {
+        text: `${ACTION_LABELS[action]} ${plural(done, 'email')} in ${plural(groups.length - errors.length, 'group')}.${problems ? ` ${problems}.` : ''} Undo any of them from History.`,
+        tone: problems ? 'warn' : 'ok',
+      }
     })
   }
 
@@ -137,8 +154,9 @@ export function CleanupPage() {
     if (!window.confirm(`Unsubscribe from ${proposal.group_name}? This uses the sender's own unsubscribe link and cannot be undone here.`)) return
     run.mutate(async () => {
       const result = await api.unsubscribe(proposal.id)
+      // Browsers block pop-ups opened after a request finishes, so show the link too.
       if (result.method !== 'one_click') window.open(result.url, '_blank', 'noopener,noreferrer')
-      return { text: `${result.message} You can also archive the old emails.` }
+      return { text: `${result.message} You can also archive the old emails.`, link: result.method === 'one_click' ? undefined : result.url }
     })
   }
 
@@ -171,7 +189,7 @@ export function CleanupPage() {
       </div>
 
       {notice && <div className={`cleanup-notice ${notice.tone === 'warn' ? 'cleanup-notice-warn' : ''}`} role="status">
-        <CheckCircle2 size={16} /><span>{notice.text}</span>
+        <CheckCircle2 size={16} /><span>{notice.text}{notice.link && <> <a href={notice.link} target="_blank" rel="noopener noreferrer">{notice.link.startsWith('mailto:') ? 'Write the unsubscribe email' : 'Open the unsubscribe page'}</a></>}</span>
         {notice.batchId && <Button className="button button-secondary" onClick={() => run.mutate(async () => { const result = await api.undoCleanup(notice.batchId!); return { text: `Undone: ${plural(result.restored, 'email')} restored in Gmail.` } })} disabled={busy}><Undo2 size={14} /> Undo</Button>}
         <button type="button" className="cleanup-notice-close" aria-label="Dismiss" onClick={() => setNotice(null)}><X size={14} /></button>
       </div>}
@@ -193,7 +211,7 @@ export function CleanupPage() {
               <summary><ShieldCheck size={15} /> What gets suggested, and what is always protected</summary>
               <p>Suggestions are newsletters (emails with an unsubscribe header) and Gmail Promotions in your inbox, older than 30 days, read or not, grouped by who sent them. An email is never suggested when it is starred or marked important in Gmail, has a real attachment, asks for an action or reply, has importance 60 or more, belongs to a category marked Protected in the Knowledge center, or has not been analyzed yet. Each email is checked again just before any action.</p>
             </details>
-            {blockedAccounts.length > 0 && <div className="cleanup-permission"><AlertCircle size={16} /><span>Cleanup actions are off for {blockedAccounts.join(', ')}. You can still review and unsubscribe. <Link to="/settings">Allow cleanup actions in Settings</Link>.</span></div>}
+            {actionsBlocked && <div className="cleanup-permission"><AlertCircle size={16} /><span>Cleanup actions are off for this account. You can still review and unsubscribe. <Link to="/settings">Allow cleanup actions in Settings</Link>.</span></div>}
 
             {selected.size > 0 && <div className="cleanup-bulk" role="region" aria-label="Selected groups">
               <b>{plural(selected.size, 'group')} selected</b><span>{plural(selectedEmails, 'email')}</span>
@@ -217,7 +235,6 @@ export function CleanupPage() {
                             <p>{proposal.addresses.join(', ')}</p>
                           </div>
                           <span className={`cleanup-kind cleanup-kind-${proposal.kind}`}>{proposal.kind === 'newsletter' ? 'Newsletter' : 'Promotions'}</span>
-                          {multipleAccounts && proposal.account_email && <span className="cleanup-account">{proposal.account_email}</span>}
                         </div>
                         <ul className="cleanup-facts">
                           <li><b>{proposal.email_count.toLocaleString()}</b> old emails{proposal.inbox_share ? ` · ${proposal.inbox_share}% of your inbox` : ''}</li>
@@ -248,7 +265,7 @@ export function CleanupPage() {
                   </section>}
           </>}
 
-          {tab === 'rules' && (rules.data?.length ? <ul className="cleanup-rule-list">
+          {tab === 'rules' && (rules.isError ? <LoadError what="rules" error={rules.error} onRetry={() => void rules.refetch()} /> : rules.data?.length ? <ul className="cleanup-rule-list">
             {rules.data.map((rule) => (
               <li key={rule.id} className={rule.enabled ? '' : 'cleanup-rule-off'}>
                 <label className="cleanup-switch" title={rule.enabled ? 'Turn off' : 'Turn on'}>
@@ -257,7 +274,7 @@ export function CleanupPage() {
                 </label>
                 <div className="cleanup-rule-copy">
                   <b>{rule.label}</b>
-                  <small>{RULE_ACTIONS.find((item) => item.value === rule.action)?.label} emails older than {rule.min_age_days} days, after every import{multipleAccounts && rule.account_email ? ` · ${rule.account_email}` : ''}</small>
+                  <small>{RULE_ACTIONS.find((item) => item.value === rule.action)?.label} emails older than {rule.min_age_days} days, after every import</small>
                   <small>{plural(rule.applied_count, 'email')} handled so far{rule.last_run_at ? ` · last run ${dateLabel(rule.last_run_at)}` : ''}</small>
                 </div>
                 <select aria-label={`Action for ${rule.label}`} value={rule.action} onChange={(event) => run.mutate(async () => { await api.updateCleanupRule(rule.id, { action: event.target.value as CleanupAction }); return { text: `Rule for ${rule.label} updated.` } })}>
@@ -268,7 +285,7 @@ export function CleanupPage() {
             ))}
           </ul> : <div className="email-explorer-empty"><Repeat size={24} /><b>No rules yet</b><span>On a suggestion, open the ⋯ menu and choose “Always archive after 30 days”. Rules run after every import, and their actions can be undone from History.</span></div>)}
 
-          {tab === 'history' && (history.isPending ? <div className="email-explorer-state"><LoaderCircle className="spin" size={20} /> Loading history…</div>
+          {tab === 'history' && (history.isError ? <LoadError what="history" error={history.error} onRetry={() => void history.refetch()} /> : history.isPending ? <div className="email-explorer-state"><LoaderCircle className="spin" size={20} /> Loading history…</div>
             : (history.data?.items.length ?? 0) === 0 ? <div className="email-explorer-empty"><History size={24} /><b>No actions yet</b><span>Every archive, mark-as-read, trash, and unsubscribe appears here.</span></div>
               : <ul className="cleanup-history-list">
                 {history.data!.items.map((batch) => (
@@ -276,7 +293,7 @@ export function CleanupPage() {
                     <span className={`cleanup-history-action cleanup-history-${batch.action}`}>{ACTION_LABELS[batch.action] ?? batch.action}</span>
                     <div className="cleanup-history-copy">
                       <b>{batch.group_name ?? 'Emails'}{batch.by_rule && <span className="cleanup-account">Rule</span>}</b>
-                      <small>{plural(batch.succeeded, 'email')}{batch.failed ? ` · ${batch.failed} failed` : ''} · {dateLabel(batch.created_at)}{multipleAccounts && batch.account_email ? ` · ${batch.account_email}` : ''}</small>
+                      <small>{plural(batch.succeeded, 'email')}{batch.failed ? ` · ${batch.failed} failed` : ''} · {dateLabel(batch.created_at)}</small>
                       {batch.subjects.length > 0 && <small className="cleanup-history-subjects">{batch.subjects.join(' · ')}</small>}
                     </div>
                     {batch.undone_at ? <span className="cleanup-account">Undone</span>
@@ -285,12 +302,12 @@ export function CleanupPage() {
                 ))}
               </ul>)}
 
-          {tab === 'hidden' && ((hidden.data?.items.length ?? 0) === 0 ? <div className="email-explorer-empty"><EyeOff size={24} /><b>Nothing hidden</b><span>Senders you snooze or never want suggested appear here.</span></div>
+          {tab === 'hidden' && (hidden.isError ? <LoadError what="hidden senders" error={hidden.error} onRetry={() => void hidden.refetch()} /> : (hidden.data?.items.length ?? 0) === 0 ? <div className="email-explorer-empty"><EyeOff size={24} /><b>Nothing hidden</b><span>Senders you snooze or never want suggested appear here.</span></div>
             : <ul className="cleanup-history-list">
               {hidden.data!.items.map((item) => (
                 <li key={`${item.kind}-${item.id}`}>
                   <span className={`cleanup-history-action ${item.kind === 'never' ? 'cleanup-history-trash' : ''}`}>{item.kind === 'never' ? 'Never' : 'Snoozed'}</span>
-                  <div className="cleanup-history-copy"><b>{item.label}</b><small>{item.kind === 'snoozed' ? `Until ${dateLabel(item.until)}` : `Since ${dateLabel(item.created_at)}`}{multipleAccounts && item.account_email ? ` · ${item.account_email}` : ''}</small></div>
+                  <div className="cleanup-history-copy"><b>{item.label}</b><small>{item.kind === 'snoozed' ? `Until ${dateLabel(item.until)}` : `Since ${dateLabel(item.created_at)}`}</small></div>
                   <Button className="button button-secondary" onClick={() => run.mutate(async () => ({ text: (await api.restoreCleanup(item.kind, item.id)).message }))} disabled={busy}><RotateCcw size={14} /> Suggest again</Button>
                 </li>
               ))}

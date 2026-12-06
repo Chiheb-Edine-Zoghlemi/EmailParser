@@ -1,4 +1,4 @@
-import type { AccountSummary, CleanupAction, CleanupActionResult, CleanupBatch, CleanupDismissed, CleanupEmailSample, CleanupProposal, CleanupRule, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
+import type { AccountSummary, BulkLabelAction, BulkResult, CleanupAction, CleanupActionResult, CleanupBatch, CleanupDismissed, CleanupEmailSample, CleanupProposal, CleanupRule, DashboardResponse, EmailDetail, EmailFacets, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
 import type { SettingsStatusResponse } from '../types/settings'
 
 const API_BASE = '/api/v1'
@@ -11,8 +11,10 @@ export type OrganizeMode = 'full' | 'new'
 const CLIENT_HEADER = { 'X-MailPilot-Client': '1' }
 
 /**
- * The account chosen in the top bar. Every GET request is limited to it, so
- * pages do not pass it around; endpoints that are not per account ignore it.
+ * The account chosen in the sidebar. Every request (reads and changes) is
+ * limited to it, so pages do not pass it around and an edit in the Knowledge
+ * center always applies to the account on screen. Endpoints that are not per
+ * account ignore it.
  */
 let accountScope: number | null = null
 
@@ -20,9 +22,29 @@ export function setAccountScope(accountId: number | null) {
   accountScope = accountId
 }
 
-function scoped(path: string, method: string | undefined) {
-  if (accountScope === null || (method && method !== 'GET')) return path
+function scoped(path: string) {
+  if (accountScope === null || /[?&]account_id=/.test(path)) return path
   return `${path}${path.includes('?') ? '&' : '?'}account_id=${accountScope}`
+}
+
+/** FastAPI sends a string, or a list of validation problems, as `detail`. */
+export function errorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object' && 'msg' in item) {
+          const field = Array.isArray((item as { loc?: unknown }).loc) ? ((item as { loc: unknown[] }).loc).filter((part) => part !== 'body' && part !== 'query').join('.') : ''
+          return `${field ? `${field}: ` : ''}${String((item as { msg: unknown }).msg)}`
+        }
+        return ''
+      })
+      .filter(Boolean)
+    if (messages.length) return messages.join('; ')
+  }
+  if (detail && typeof detail === 'object' && 'message' in detail) return String((detail as { message: unknown }).message)
+  return fallback
 }
 
 /** Link to open (or download) an attachment; the browser fetches it directly. */
@@ -31,20 +53,21 @@ export function attachmentUrl(emailId: number, attachmentId: number, download = 
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API_BASE}${scoped(path, options.method)}`, {
+  const response = await fetch(`${API_BASE}${scoped(path)}`, {
     ...options,
     headers: { Accept: 'application/json', ...CLIENT_HEADER, ...options.headers },
   })
 
   if (!response.ok) {
     const responseText = await response.text().catch(() => '')
-    let detail = responseText
+    const fallback = `Request failed (${response.status})`
+    let message = responseText.trim() || fallback
     try {
-      detail = JSON.parse(responseText).detail ?? responseText
+      message = errorMessage(JSON.parse(responseText).detail, message)
     } catch {
       // Keep a plain text error response readable.
     }
-    throw new Error(detail || `Request failed (${response.status})`)
+    throw new Error(message)
   }
   return (await response.json()) as T
 }
@@ -77,13 +100,16 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ full_reprocess: fullReprocess }),
   }),
-  searchEmails: (filters: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) => {
+  searchEmails: (filters: Record<string, string | string[] | number | boolean | undefined>, signal?: AbortSignal) => {
     const params = new URLSearchParams()
     Object.entries(filters).forEach(([key, value]) => {
-      if (value !== undefined && value !== '') params.set(key, String(value))
+      // Several values of one filter (for example two categories) match any of them.
+      if (Array.isArray(value)) value.filter(Boolean).forEach((item) => params.append(key, item))
+      else if (value !== undefined && value !== '') params.set(key, String(value))
     })
     return request<EmailSearchResponse>(`/emails?${params.toString()}`, { signal })
   },
+  emailFacets: (signal?: AbortSignal) => request<EmailFacets>('/emails/facets', { signal }),
   emailDetail: (emailId: number, signal?: AbortSignal) => request<EmailDetail>(`/emails/${emailId}`, { signal }),
   explorer: (kind: ExplorerResponse['kind'], signal?: AbortSignal) => request<ExplorerResponse>(`/explorers/${kind}`, { signal }),
   cleanupProposals: (signal?: AbortSignal) => request<{ items: CleanupProposal[] }>('/cleanup/proposals', { signal }),
@@ -125,6 +151,16 @@ export const api = {
     body: JSON.stringify(concept),
   }),
   deleteKnowledgeConcept: (section: KnowledgeConceptSection, id: number) => request<{ status: string; concept_id: number; affected_emails: number }>(`/knowledge/concepts/${section}/${id}`, { method: 'DELETE' }),
+  deleteKnowledgeConcepts: (section: KnowledgeConceptSection, conceptIds: number[]) => request<BulkResult>(`/knowledge/concepts/${section}/bulk-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ concept_ids: conceptIds }),
+  }),
+  bulkLabels: (section: KnowledgeSectionId, action: BulkLabelAction, labels: string[], conceptId?: number | null) => request<BulkResult>(`/knowledge/sections/${section}/labels/bulk`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, labels, concept_id: conceptId ?? null }),
+  }),
   knowledgeCandidates: (conceptType?: string, signal?: AbortSignal) => request<KnowledgeCandidate[]>(`/knowledge/candidates${conceptType ? `?concept_type=${encodeURIComponent(conceptType)}` : ''}`, { signal }),
   entities: (signal?: AbortSignal) => request<{ items: EntityItem[] }>('/entities', { signal }),
   entity: (entityId: number, signal?: AbortSignal) => request<EntityDetail>(`/entities/${entityId}`, { signal }),

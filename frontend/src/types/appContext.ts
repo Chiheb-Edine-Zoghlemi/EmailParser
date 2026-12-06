@@ -9,7 +9,7 @@ export interface AppOutletContext {
   gmailStatus: GmailStatusResponse | undefined
   connectGmail: UseMutationResult<JobStartResponse, Error, void, unknown>
   syncGmail: UseMutationResult<JobStartResponse, Error, SyncRequestOptions, unknown>
-  /** Account chosen in the top bar; null shows all accounts. */
+  /** Account chosen in the sidebar; null only before any account is connected. */
   accountId: number | null
   accounts: AccountSummary[]
 }

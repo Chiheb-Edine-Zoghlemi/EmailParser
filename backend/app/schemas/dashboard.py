@@ -146,8 +146,12 @@ class KnowledgeConceptDetail(KnowledgeConceptResponse):
 
 class KnowledgeSectionResponse(BaseModel):
     section: str
+    # The account these lists belong to (each account has its own knowledge).
+    account_id: int | None = None
     concepts: list[KnowledgeConceptDetail]
     discoveries: list[KnowledgeLabelItem]
+    # Labels the user dismissed from New discoveries; restorable.
+    rejected: list[KnowledgeLabelItem] = Field(default_factory=list)
     label_count: int
     assigned_label_count: int
 
@@ -169,6 +173,42 @@ class KnowledgeConceptUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     entity_type: str | None = Field(default=None, max_length=40)
     protected: bool | None = None
+
+
+class BulkConceptDelete(BaseModel):
+    concept_ids: list[int] = Field(min_length=1, max_length=5000)
+
+
+class BulkLabelAction(BaseModel):
+    """Act on many New-discovery labels at once.
+
+    ``confirm`` makes each label its own concept (same name) unless
+    ``concept_id`` puts them all into one existing concept; ``reject``
+    dismisses them; ``restore`` brings rejected labels back.
+    """
+
+    labels: list[str] = Field(min_length=1, max_length=5000)
+    action: str = Field(pattern="^(confirm|reject|restore|unassign)$")
+    concept_id: int | None = None
+
+
+class BulkResult(BaseModel):
+    status: str
+    changed: int
+    affected_emails: int = 0
+
+
+class FacetItem(BaseModel):
+    name: str
+    email_count: int
+
+
+class EmailFacetsResponse(BaseModel):
+    """The values each email filter can take in one account, for pick lists."""
+
+    categories: list[FacetItem]
+    keywords: list[FacetItem]
+    document_types: list[FacetItem]
 
 
 class FeedbackResponse(BaseModel):

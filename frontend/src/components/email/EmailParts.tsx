@@ -33,7 +33,10 @@ function emailHtmlDocument(html: string, allowRemoteImages = false) {
   // Inline images are stored as data: URIs, so they always show.
   const imageSources = allowRemoteImages ? 'https: http: data: cid:' : 'data: cid:'
   const safetyHead = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imageSources}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri https://mail.google.com"><base href="https://mail.google.com/"><style>html,body{min-height:100%;box-sizing:border-box}body{margin:0;padding:20px;color:#202124;background:#fff;font:14px Arial,sans-serif;line-height:1.55;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>`
-  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (head) => `${head}${safetyHead}`)
+  // Our head always comes first, so the security policy applies before any of
+  // the email's own markup (whose <head> may be missing, late, or malformed;
+  // `<head` alone would also match <header>). Browsers merge the email's
+  // later <html>/<head>/<body> tags into this document.
   return `<!doctype html><html><head>${safetyHead}</head><body>${html}</body></html>`
 }
 

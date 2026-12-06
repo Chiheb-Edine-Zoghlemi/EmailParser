@@ -195,15 +195,20 @@ def never_suggest(proposal_id: int, db: Session = Depends(get_db)) -> dict[str, 
 
 
 @router.get("/dismissed", response_model=CleanupDismissedResponse, summary="Senders hidden from suggestions")
-def dismissed(db: Session = Depends(get_db)) -> CleanupDismissedResponse:
+def dismissed(account_id: int | None = None, db: Session = Depends(get_db)) -> CleanupDismissedResponse:
     emails = dict(db.execute(select(GmailAccount.id, GmailAccount.email)).all())
+    exclusions = select(CleanupExclusion).order_by(CleanupExclusion.created_at.desc())
+    snoozed = select(CleanupProposal).where(CleanupProposal.status == "snoozed").order_by(CleanupProposal.snoozed_until)
+    if account_id is not None:
+        exclusions = exclusions.where(CleanupExclusion.account_id == account_id)
+        snoozed = snoozed.where(CleanupProposal.account_id == account_id)
     items = [
         CleanupDismissedItem(id=item.id, kind="never", label=item.label, account_email=emails.get(item.account_id), created_at=item.created_at)
-        for item in db.scalars(select(CleanupExclusion).order_by(CleanupExclusion.created_at.desc()))
+        for item in db.scalars(exclusions)
     ]
     items += [
         CleanupDismissedItem(id=item.id, kind="snoozed", label=item.group_name, account_email=emails.get(item.account_id), until=item.snoozed_until, created_at=item.created_at)
-        for item in db.scalars(select(CleanupProposal).where(CleanupProposal.status == "snoozed").order_by(CleanupProposal.snoozed_until))
+        for item in db.scalars(snoozed)
     ]
     return CleanupDismissedResponse(items=items)
 
@@ -250,8 +255,11 @@ def _rule_item(db: Session, rule: CleanupRule) -> CleanupRuleItem:
 
 
 @router.get("/rules", response_model=list[CleanupRuleItem], summary="List automatic cleanup rules")
-def list_rules(db: Session = Depends(get_db)) -> list[CleanupRuleItem]:
-    return [_rule_item(db, rule) for rule in db.scalars(select(CleanupRule).order_by(CleanupRule.created_at.desc()))]
+def list_rules(account_id: int | None = None, db: Session = Depends(get_db)) -> list[CleanupRuleItem]:
+    query = select(CleanupRule).order_by(CleanupRule.created_at.desc())
+    if account_id is not None:
+        query = query.where(CleanupRule.account_id == account_id)
+    return [_rule_item(db, rule) for rule in db.scalars(query)]
 
 
 @router.patch("/rules/{rule_id}", response_model=CleanupRuleItem, summary="Turn a rule on or off, or change it")
@@ -278,10 +286,14 @@ def delete_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
 
 
 @router.get("/history", response_model=CleanupHistoryResponse, summary="Recent cleanup actions, one entry per action")
-def cleanup_history(db: Session = Depends(get_db)) -> CleanupHistoryResponse:
-    rows = list(db.scalars(
-        select(ActionHistory).where(ActionHistory.batch_id.is_not(None)).order_by(ActionHistory.created_at.desc(), ActionHistory.id.desc()).limit(2000)
-    ))
+def cleanup_history(account_id: int | None = None, db: Session = Depends(get_db)) -> CleanupHistoryResponse:
+    rows = [
+        row for row in db.scalars(
+            select(ActionHistory).where(ActionHistory.batch_id.is_not(None))
+            .order_by(ActionHistory.created_at.desc(), ActionHistory.id.desc()).limit(4000)
+        )
+        if account_id is None or (row.details or {}).get("account_id") == account_id
+    ][:2000]
     groups: dict[str, list[ActionHistory]] = defaultdict(list)
     for row in rows:
         groups[row.batch_id].append(row)
@@ -292,7 +304,7 @@ def cleanup_history(db: Session = Depends(get_db)) -> CleanupHistoryResponse:
     items = []
     for batch_id, batch in groups.items():
         first = batch[0]
-        created = first.created_at if first.created_at.tzinfo else first.created_at.replace(tzinfo=UTC)
+        created = first.created_at
         succeeded = sum(row.result == "completed" for row in batch)
         undone = next((row.undone_at for row in batch if row.undone_at), None)
         rule_id = first.details.get("rule_id")

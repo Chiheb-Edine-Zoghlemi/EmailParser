@@ -14,10 +14,19 @@ engine = create_engine(
 )
 
 if settings.database_url.startswith("sqlite"):
+    in_memory = ":memory:" in settings.database_url or settings.database_url.rstrip("/") == "sqlite:"
+
     @event.listens_for(engine, "connect")
-    def enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    def configure_sqlite(dbapi_connection, _connection_record) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # The background job and API requests write at the same time: wait for
+        # a lock instead of failing with "database is locked", and let readers
+        # work while a job writes (write-ahead log).
+        cursor.execute("PRAGMA busy_timeout=15000")
+        if not in_memory:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.close()
 
 

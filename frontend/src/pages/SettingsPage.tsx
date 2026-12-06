@@ -17,7 +17,8 @@ function dateTime(value: string | null | undefined) {
 export function SettingsPage() {
   const { demoMode, data, gmailStatus, connectGmail, syncGmail, accounts } = useOutletContext<AppOutletContext>()
   const queryClient = useQueryClient()
-  const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal), enabled: !demoMode, refetchInterval: 2000 })
+  // Poll only while a job runs; the shell refreshes it once more when the job ends.
+  const settings = useQuery({ queryKey: ['settings-status'], queryFn: ({ signal }) => api.settingsStatus(signal), enabled: !demoMode, refetchInterval: () => (ACTIVE.includes(data?.latest_job?.status ?? '') ? 2000 : false) })
   const [aiBatchDraft, setAiBatchDraft] = useState('5')
   const [batchSaved, setBatchSaved] = useState(false)
 
@@ -73,6 +74,7 @@ export function SettingsPage() {
         <div className="local-settings-badge"><span className="local-status-dot" /> Stored locally</div>
       </div>
 
+      {!demoMode && settings.isError && <div className="inline-error" role="alert">Could not load the current settings: {settings.error.message} <button type="button" className="subtle-link" onClick={() => void settings.refetch()}>Try again</button></div>}
       {demoMode && <div className="settings-demo-note"><AlertTriangle size={15} /> Demo mode is showing sample dashboard data. Connections are disabled in demo mode.</div>}
 
       <section className="settings-section">

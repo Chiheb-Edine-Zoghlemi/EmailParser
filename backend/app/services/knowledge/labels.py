@@ -1,15 +1,25 @@
 """Map raw AI labels onto Knowledge Center concepts and apply them to emails.
 
-Analysis stores each email's category, document type, and keywords exactly as
-the AI extracted them (``ExtractedLabel``). A raw label belongs to a concept when:
+Analysis stores each email's category, document type, keywords, and entities
+exactly as the AI extracted them (``ExtractedLabel``), one row per value and
+tagged with its kind. Every Gmail account has its own concepts: a label only
+ever maps onto a concept of the same kind *and the same account* as its email,
+so one mailbox never references another mailbox's knowledge.
+
+Within an account, a raw label belongs to a concept when:
 
 1. the user assigned it to that concept (alias with source "user"), or
 2. its normalized text equals the concept's name, or
 3. AI organization assigned it to that concept (any other alias).
 
-Labels that match none of these are "new discoveries". After any change to the
-mapping, ``apply_labels`` rewrites the affected emails: category and keyword
-links, plus the category and document type names on the latest analysis.
+Labels that match none of these, and that the user has not rejected, are
+"new discoveries". After any change to the mapping, ``apply_labels`` rewrites
+the affected emails: category, keyword, and entity links, plus the category
+and document type names on the latest analysis.
+
+A user correction on one email edits that email's raw labels (or its scores),
+so every later mapping change keeps it. The correction is also recorded on the
+analysis (``USER_EDITS``) and replayed when the email is analyzed again.
 """
 
 from collections import defaultdict
@@ -32,6 +42,7 @@ from app.models import (
     KnowledgeCandidate,
     KnowledgeHistory,
     KnowledgeRelationship,
+    RejectedLabel,
 )
 from app.models.models import email_entities
 from app.services.knowledge.resolver import normalize_concept
@@ -44,6 +55,10 @@ ENTITY_TYPES = ("company", "brand", "government", "person", "organization", "ser
 MAX_ENTITIES_PER_EMAIL = 8
 USER_CORRECTION_MODEL = "user-correction"
 MAX_KEYWORDS_PER_EMAIL = 12
+# ``extracted_data`` key holding the user's corrections of one email:
+# {"values": {field: value}, "labels": [{"type", "old", "new", "entity_type"}]}.
+USER_EDITS = "_user_edits"
+SCALAR_FIELDS = ("importance_score", "urgency_score", "requires_action", "requires_reply")
 
 
 def concept_name(concept: Any) -> str:
@@ -54,19 +69,26 @@ def concept_key(concept: Any) -> str:
     return concept.normalized_keyword if isinstance(concept, Keyword) else concept.normalized_name
 
 
-def list_concepts(db: Session, label_type: str) -> list[Any]:
+def _key_column(model):
+    return model.normalized_keyword if model is Keyword else model.normalized_name
+
+
+def _in_account(column, account_id: int | None):
+    return column.is_(None) if account_id is None else column == account_id
+
+
+def list_concepts(db: Session, label_type: str, account_id: int | None) -> list[Any]:
+    """The concepts of one kind that belong to one account."""
     model = MODELS[label_type]
-    query = select(model)
+    query = select(model).where(_in_account(model.account_id, account_id))
     if model is Category:
         query = query.where(Category.parent_id.is_(None))
     return list(db.scalars(query.order_by(model.id)).all())
 
 
-def find_concept(db: Session, label_type: str, name: str) -> Any | None:
+def find_concept(db: Session, label_type: str, name: str, account_id: int | None) -> Any | None:
     model = MODELS[label_type]
-    key = normalize_concept(name)
-    column = model.normalized_keyword if model is Keyword else model.normalized_name
-    query = select(model).where(column == key)
+    query = select(model).where(_key_column(model) == normalize_concept(name), _in_account(model.account_id, account_id))
     if model is Category:
         query = query.where(Category.parent_id.is_(None))
     return db.scalar(query.limit(1))
@@ -77,6 +99,7 @@ def create_concept(
     label_type: str,
     name: str,
     *,
+    account_id: int | None,
     description: str | None = None,
     user_defined: bool = False,
     entity_type: str | None = None,
@@ -85,20 +108,36 @@ def create_concept(
     key = normalize_concept(name)
     if label_type == "main_category":
         concept = Category(
-            name=name, normalized_name=key, description=description,
+            name=name, normalized_name=key, description=description, account_id=account_id,
             category_type="main", status="active", user_defined=user_defined,
         )
     elif label_type == "keyword":
-        concept = Keyword(keyword=name, normalized_keyword=key, description=description, user_defined=user_defined)
+        concept = Keyword(keyword=name, normalized_keyword=key, description=description, user_defined=user_defined, account_id=account_id)
     elif label_type == "entity":
         concept = Entity(
-            name=name, normalized_name=key, description=description, user_defined=user_defined,
+            name=name, normalized_name=key, description=description, user_defined=user_defined, account_id=account_id,
             entity_type=entity_type if entity_type in ENTITY_TYPES else "other",
         )
     else:
-        concept = DocumentType(name=name, normalized_name=key, description=description, user_defined=user_defined)
+        concept = DocumentType(name=name, normalized_name=key, description=description, user_defined=user_defined, account_id=account_id)
     db.add(concept)
     db.flush()
+    return concept
+
+
+def ensure_concept(
+    db: Session, label_type: str, name: str, *, account_id: int | None, user_defined: bool = False,
+    description: str | None = None, entity_type: str | None = None,
+) -> Any:
+    """The account's concept with this name, created when missing."""
+    concept = find_concept(db, label_type, name, account_id)
+    if concept is None:
+        concept = create_concept(
+            db, label_type, name, account_id=account_id, user_defined=user_defined,
+            description=description, entity_type=entity_type,
+        )
+    elif user_defined and not concept.user_defined:
+        concept.user_defined = True
     return concept
 
 
@@ -153,9 +192,38 @@ def record_labels(
         email.extracted_labels.append(label)
 
 
+def replace_label(
+    db: Session, email: Email, label_type: str, old_name: str | None, new_name: str,
+    *, entity_type: str | None = None, is_sender: bool | None = None,
+) -> str:
+    """Swap one raw label of an email (a user correction). Returns the new key.
+
+    A single-valued kind (category, document type) replaces whatever the email
+    had; keywords and entities replace ``old_name`` and keep the rest.
+    """
+    new_key = normalize_concept(new_name)[:240]
+    old_key = normalize_concept(old_name)[:240] if old_name else None
+    single = label_type in {"main_category", "document_type"}
+    kept_sender = False
+    for label in list(email.extracted_labels):
+        if label.label_type != label_type:
+            continue
+        if single or label.normalized_name in {old_key, new_key}:
+            kept_sender = kept_sender or label.is_sender
+            email.extracted_labels.remove(label)
+    db.flush()
+    label = ExtractedLabel(label_type=label_type, name=" ".join(new_name.split())[:220], normalized_name=new_key)
+    if label_type == "entity":
+        label.entity_type = entity_type if entity_type in ENTITY_TYPES else "other"
+        label.is_sender = kept_sender if is_sender is None else is_sender
+    email.extracted_labels.append(label)
+    db.flush()
+    return new_key
+
+
 @dataclass
 class LabelMapping:
-    """Which concept each normalized raw label belongs to, and why."""
+    """Which concept each normalized raw label of one account belongs to, and why."""
 
     concepts: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)  # "user", "name", or "ai"
@@ -164,12 +232,13 @@ class LabelMapping:
         return self.concepts.get(key)
 
 
-def build_mapping(db: Session, label_type: str) -> LabelMapping:
-    concepts = list_concepts(db, label_type)
+def build_mapping(db: Session, label_type: str, account_id: int | None) -> LabelMapping:
+    concepts = list_concepts(db, label_type, account_id)
     by_id = {concept.id: concept for concept in concepts}
     mapping = LabelMapping()
     user_aliases: dict[str, Any] = {}
-    for alias in db.scalars(select(ConceptAlias).where(ConceptAlias.concept_type == label_type).order_by(ConceptAlias.id)):
+    aliases = select(ConceptAlias).where(ConceptAlias.concept_type == label_type, _in_account(ConceptAlias.account_id, account_id))
+    for alias in db.scalars(aliases.order_by(ConceptAlias.id)):
         concept = by_id.get(alias.concept_id)
         key = normalize_concept(alias.alias)
         if concept is None or not key:
@@ -193,12 +262,15 @@ def assign_labels(
     label_type: str,
     assignments: dict[str, tuple[str, Any | None]],
     *,
+    account_id: int | None,
     source: str,
 ) -> None:
-    """Point raw labels at concepts. ``assignments`` maps key -> (display name, concept or None)."""
+    """Point raw labels of one account at concepts. ``assignments`` maps key -> (display name, concept or None)."""
     if not assignments:
         return
-    existing = db.scalars(select(ConceptAlias).where(ConceptAlias.concept_type == label_type)).all()
+    existing = db.scalars(
+        select(ConceptAlias).where(ConceptAlias.concept_type == label_type, _in_account(ConceptAlias.account_id, account_id))
+    ).all()
     for alias in existing:
         if normalize_concept(alias.alias) in assignments:
             db.delete(alias)
@@ -208,30 +280,67 @@ def assign_labels(
     for key, (name, concept) in assignments.items():
         if concept is None or concept_key(concept) == key:
             continue  # unassigned, or already matched by the concept's own name
-        db.add(ConceptAlias(concept_type=label_type, concept_id=concept.id, alias=name[:220], confidence=1.0, source=source))
+        db.add(ConceptAlias(
+            concept_type=label_type, concept_id=concept.id, account_id=account_id,
+            alias=name[:220], confidence=1.0, source=source,
+        ))
     db.flush()
 
 
-def emails_with_labels(db: Session, label_type: str, keys: Iterable[str]) -> set[int]:
+def _account_email_ids(account_id: int | None):
+    return select(Email.id).where(_in_account(Email.account_id, account_id))
+
+
+def emails_with_labels(db: Session, label_type: str, keys: Iterable[str], account_id: int | None) -> set[int]:
     keys = list(set(keys))
     found: set[int] = set()
     for offset in range(0, len(keys), 500):
         found.update(db.scalars(
-            select(ExtractedLabel.email_id).where(
+            select(ExtractedLabel.email_id)
+            .join(Email, Email.id == ExtractedLabel.email_id)
+            .where(
                 ExtractedLabel.label_type == label_type,
                 ExtractedLabel.normalized_name.in_(keys[offset:offset + 500]),
+                _in_account(Email.account_id, account_id),
             )
         ).all())
     return found
 
 
 def concept_email_ids(db: Session, label_type: str, concept: Any, mapping: LabelMapping | None = None) -> set[int]:
-    mapping = mapping or build_mapping(db, label_type)
+    mapping = mapping or build_mapping(db, label_type, concept.account_id)
     keys = [key for key, mapped in mapping.concepts.items() if mapped.id == concept.id]
-    ids = emails_with_labels(db, label_type, keys)
+    ids = emails_with_labels(db, label_type, keys, concept.account_id)
     if isinstance(concept, (Category, Keyword, Entity)):
         ids.update(email.id for email in concept.emails)
     return ids
+
+
+def user_edits(classification: Classification | None) -> dict:
+    """The user's corrections recorded on an analysis (empty when there are none)."""
+    data = (classification.extracted_data or {}) if classification is not None else {}
+    edits = data.get(USER_EDITS) or {}
+    return {"values": dict(edits.get("values") or {}), "labels": list(edits.get("labels") or [])}
+
+
+def store_user_edits(classification: Classification, edits: dict) -> None:
+    data = dict(classification.extracted_data or {})
+    if edits.get("values") or edits.get("labels"):
+        data[USER_EDITS] = {"values": edits.get("values") or {}, "labels": edits.get("labels") or []}
+    else:
+        data.pop(USER_EDITS, None)
+    classification.extracted_data = data  # a new dict, so the JSON column is saved
+
+
+def replay_user_edits(db: Session, email: Email, classification: Classification, edits: dict) -> None:
+    """Re-apply earlier corrections to a fresh analysis of the same email."""
+    for field_name, value in (edits.get("values") or {}).items():
+        if field_name in SCALAR_FIELDS:
+            setattr(classification, field_name, value)
+    for op in edits.get("labels") or []:
+        if op.get("type") in LABEL_TYPES and op.get("new"):
+            replace_label(db, email, op["type"], op.get("old"), op["new"], entity_type=op.get("entity_type"))
+    store_user_edits(classification, edits)
 
 
 def apply_labels(
@@ -239,15 +348,21 @@ def apply_labels(
     label_types: Iterable[str] = LABEL_TYPES,
     email_ids: Iterable[int] | None = None,
 ) -> int:
-    """Rewrite emails from their raw labels and the current mapping."""
+    """Rewrite emails from their raw labels and their own account's mapping."""
     label_types = tuple(label_types)
-    mappings = {label_type: build_mapping(db, label_type) for label_type in label_types}
     if email_ids is None:
         ids = list(db.scalars(
             select(ExtractedLabel.email_id).where(ExtractedLabel.label_type.in_(label_types)).distinct()
         ).all())
     else:
         ids = list(set(email_ids))
+
+    mappings: dict[tuple[str, int | None], LabelMapping] = {}
+
+    def mapping_for(label_type: str, account_id: int | None) -> LabelMapping:
+        if (label_type, account_id) not in mappings:
+            mappings[(label_type, account_id)] = build_mapping(db, label_type, account_id)
+        return mappings[(label_type, account_id)]
 
     for offset in range(0, len(ids), 400):
         chunk = ids[offset:offset + 400]
@@ -268,33 +383,31 @@ def apply_labels(
         senders: list[tuple[int, int]] = []
         for email in emails:
             classification = latest.get(email.id)
-            if classification is not None and classification.ai_model == USER_CORRECTION_MODEL:
-                continue  # the user's own correction wins over raw AI labels
             labels: dict[str, list[ExtractedLabel]] = defaultdict(list)
             for label in email.extracted_labels:
                 labels[label.label_type].append(label)
 
             if "main_category" in label_types and labels["main_category"]:
                 raw = labels["main_category"][0]
-                concept = mappings["main_category"].get(raw.normalized_name)
+                concept = mapping_for("main_category", email.account_id).get(raw.normalized_name)
                 email.categories = [concept] if concept else []
                 if classification is not None:
                     classification.main_category = (concept_name(concept) if concept else raw.name)[:80]
             if "document_type" in label_types and labels["document_type"] and classification is not None:
                 raw = labels["document_type"][0]
-                concept = mappings["document_type"].get(raw.normalized_name)
+                concept = mapping_for("document_type", email.account_id).get(raw.normalized_name)
                 classification.document_type = (concept_name(concept) if concept else raw.name)[:100]
             if "keyword" in label_types:
                 keywords: list[Keyword] = []
                 for label in labels["keyword"]:
-                    concept = mappings["keyword"].get(label.normalized_name)
+                    concept = mapping_for("keyword", email.account_id).get(label.normalized_name)
                     if concept is not None and concept not in keywords:
                         keywords.append(concept)
                 email.keywords = keywords
             if "entity" in label_types:
                 entities: list[Entity] = []
                 for label in labels["entity"]:
-                    concept = mappings["entity"].get(label.normalized_name)
+                    concept = mapping_for("entity", email.account_id).get(label.normalized_name)
                     if concept is None:
                         continue
                     if concept not in entities:
@@ -343,15 +456,62 @@ def remove_concept(db: Session, label_type: str, concept: Any, *, action: str, r
     return affected
 
 
-def unassigned_label_count(db: Session) -> int:
-    """Distinct raw labels that no concept claims yet (the "new discoveries")."""
+def rejected_keys(db: Session, label_type: str, account_id: int | None) -> set[str]:
+    return set(db.scalars(
+        select(RejectedLabel.normalized_name).where(
+            RejectedLabel.label_type == label_type, _in_account(RejectedLabel.account_id, account_id),
+        )
+    ))
+
+
+def reject_labels(db: Session, label_type: str, account_id: int | None, names: Iterable[str]) -> int:
+    """Dismiss raw labels: they leave New discoveries and AI organization skips them."""
+    existing = rejected_keys(db, label_type, account_id)
+    added = 0
+    for name in names:
+        clean = " ".join(name.split())[:220]
+        key = normalize_concept(clean)[:240]
+        if not key or key in existing:
+            continue
+        existing.add(key)
+        db.add(RejectedLabel(account_id=account_id, label_type=label_type, name=clean, normalized_name=key))
+        added += 1
+    db.flush()
+    return added
+
+
+def restore_labels(db: Session, label_type: str, account_id: int | None, names: Iterable[str]) -> int:
+    keys = {normalize_concept(name)[:240] for name in names}
+    result = db.execute(delete(RejectedLabel).where(
+        RejectedLabel.label_type == label_type, _in_account(RejectedLabel.account_id, account_id),
+        RejectedLabel.normalized_name.in_(keys),
+    ))
+    db.flush()
+    return result.rowcount or 0
+
+
+def account_ids_with_labels(db: Session) -> list[int | None]:
+    """Every account that has raw labels (None for emails without an account)."""
+    return list(db.scalars(
+        select(Email.account_id).where(Email.id.in_(select(ExtractedLabel.email_id))).distinct()
+    ))
+
+
+def unassigned_label_count(db: Session, account_id: int | None = None, *, all_accounts: bool = False) -> int:
+    """Distinct raw labels that no concept of their account claims (the "new discoveries")."""
+    accounts = account_ids_with_labels(db) if all_accounts else [account_id]
     total = 0
-    for label_type in LABEL_TYPES:
-        mapping = build_mapping(db, label_type)
-        keys = db.scalars(
-            select(ExtractedLabel.normalized_name).where(ExtractedLabel.label_type == label_type).distinct()
-        ).all()
-        total += sum(1 for key in keys if key not in mapping.concepts)
+    for account in accounts:
+        for label_type in LABEL_TYPES:
+            mapping = build_mapping(db, label_type, account)
+            rejected = rejected_keys(db, label_type, account)
+            keys = db.scalars(
+                select(ExtractedLabel.normalized_name)
+                .join(Email, Email.id == ExtractedLabel.email_id)
+                .where(ExtractedLabel.label_type == label_type, _in_account(Email.account_id, account))
+                .distinct()
+            ).all()
+            total += sum(1 for key in keys if key not in mapping.concepts and key not in rejected)
     return total
 
 
@@ -366,15 +526,15 @@ class LabelStat:
         return len(self.email_ids)
 
 
-def label_stats(db: Session, label_type: str, account_id: int | None = None) -> list[LabelStat]:
-    """Distinct raw labels of one type, most used first (optionally from one mailbox)."""
+def label_stats(db: Session, label_type: str, account_id: int | None) -> list[LabelStat]:
+    """Distinct raw labels of one kind in one account's emails, most used first."""
     names: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     emails: dict[str, set[int]] = defaultdict(set)
-    query = select(ExtractedLabel.normalized_name, ExtractedLabel.name, ExtractedLabel.email_id).where(
-        ExtractedLabel.label_type == label_type
+    query = (
+        select(ExtractedLabel.normalized_name, ExtractedLabel.name, ExtractedLabel.email_id)
+        .join(Email, Email.id == ExtractedLabel.email_id)
+        .where(ExtractedLabel.label_type == label_type, _in_account(Email.account_id, account_id))
     )
-    if account_id is not None:
-        query = query.join(Email, Email.id == ExtractedLabel.email_id).where(Email.account_id == account_id)
     for key, name, email_id in db.execute(query):
         names[key][name] += 1
         emails[key].add(email_id)

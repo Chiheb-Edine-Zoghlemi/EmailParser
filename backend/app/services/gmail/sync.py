@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.database.session import SessionLocal
-from app.models import Attachment, Email, MailThread, Sender, SyncState
+from app.models import ActionHistory, Attachment, Email, MailThread, Sender, SyncState
 from app.services.gmail.auth import gmail_client
 from app.services.gmail.mime import ParsedMessage, parse_gmail_message
 from app.services.jobs import job_runner
@@ -107,10 +107,30 @@ def _utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
+def _trashed_by_cleanup(db: Session, email: Email) -> bool:
+    """MailPilot moved this email to the trash and the action can still be undone."""
+    return db.scalar(
+        select(ActionHistory.id).where(
+            ActionHistory.email_id == email.id,
+            ActionHistory.action == "trash",
+            ActionHistory.result == "completed",
+            ActionHistory.undone_at.is_(None),
+        ).limit(1)
+    ) is not None
+
+
 def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None, account_id: int | None = None) -> str:
     """Save one Gmail message. Returns "new", "updated", "removed", or "skipped"."""
     if "SPAM" in parsed.gmail_labels or "TRASH" in parsed.gmail_labels:
         existing = db.scalar(_email_query(parsed.gmail_id, account_id))
+        if existing and _trashed_by_cleanup(db, existing):
+            # Keep it (and its analysis) so Undo in Cleanup can restore it.
+            existing.gmail_labels = parsed.gmail_labels
+            existing.is_in_inbox = False
+            existing.is_trashed = True
+            if generation:
+                existing.sync_generation = generation
+            return "updated"
         if existing:
             db.delete(existing)
             return "removed"
@@ -158,6 +178,7 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
     email.snippet = parsed.snippet
     email.is_read = parsed.is_read
     email.is_in_inbox = parsed.is_in_inbox
+    email.is_trashed = False
     # Only real files count; images shown inside the body do not.
     email.has_attachments = any(not attachment.is_inline for attachment in parsed.attachments)
     email.gmail_labels = parsed.gmail_labels
@@ -374,10 +395,17 @@ class GmailSyncService:
             with SessionLocal() as db:
                 state = _sync_state(db, self.account_id)
                 # Only this account's emails: other mailboxes are untouched.
+                # A full import never lists Trash, so keep emails MailPilot
+                # trashed while their undo is still possible.
+                undoable_trash = select(ActionHistory.email_id).where(
+                    ActionHistory.action == "trash", ActionHistory.result == "completed",
+                    ActionHistory.undone_at.is_(None), ActionHistory.email_id.is_not(None),
+                )
                 stale = db.execute(
                     delete(Email).where(
                         Email.account_id == self.account_id,
                         or_(Email.sync_generation.is_(None), Email.sync_generation != generation),
+                        Email.id.not_in(undoable_trash),
                     )
                 )
                 self.counts["removed"] += stale.rowcount or 0

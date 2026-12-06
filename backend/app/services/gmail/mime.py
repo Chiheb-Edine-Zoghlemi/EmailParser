@@ -1,4 +1,5 @@
 import base64
+import codecs
 import hashlib
 import re
 from dataclasses import dataclass
@@ -75,14 +76,45 @@ def _decode_header(value: str | None) -> str:
         return value.strip()
 
 
-def _decode_part(data: str | None) -> str:
+_CHARSET = re.compile(r"""charset\s*=\s*["']?([\w.:-]+)""", re.IGNORECASE)
+
+
+def _charset(content_type: str) -> str | None:
+    """The declared character set of a MIME part, when Python knows it."""
+    match = _CHARSET.search(content_type or "")
+    if not match:
+        return None
+    name = match.group(1).strip().lower()
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return None
+    return name
+
+
+def _decode_part(data: str | None, charset: str | None = None) -> str:
+    """Decode a Gmail body part with its declared charset (UTF-8 when none is given).
+
+    Undeclared bytes that are not valid UTF-8 are almost always Windows-1252
+    (a superset of Latin-1), so that is the fallback before replacing bytes.
+    """
     if not data:
         return ""
     encoded = data + ("=" * (-len(data) % 4))
     try:
-        return base64.urlsafe_b64decode(encoded).decode("utf-8", errors="replace")
+        raw = base64.urlsafe_b64decode(encoded)
     except (ValueError, base64.binascii.Error):
         return ""
+    for name in (charset, "utf-8"):
+        if name:
+            try:
+                return raw.decode(name)
+            except (UnicodeDecodeError, LookupError):
+                pass
+    try:
+        return raw.decode("cp1252")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def _html_to_text(value: str) -> str:
@@ -128,7 +160,7 @@ def _collect_parts(
         )
         return
 
-    data = _decode_part(raw_data)
+    data = _decode_part(raw_data, _charset(headers.get("content-type", ""))) if mime_type.startswith("text/") else ""
     if mime_type == "text/plain" and data:
         plain.append(data)
     elif mime_type == "text/html" and data:

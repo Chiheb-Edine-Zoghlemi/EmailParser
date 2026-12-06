@@ -37,8 +37,8 @@ def _entity_rows(db: Session, entity_id: int | None = None, account_id: int | No
         .order_by(func.count(Email.id).desc(), Entity.name.asc())
     )
     if account_id is not None:
-        # Only entities that appear in this mailbox.
-        statement = statement.having(func.count(Email.id) > 0)
+        # Entities belong to one mailbox; list that mailbox's own.
+        statement = statement.where(Entity.account_id == account_id)
     if entity_id is not None:
         statement = statement.where(Entity.id == entity_id)
     return db.execute(statement).all()
@@ -100,6 +100,12 @@ def list_entities(account_id: int | None = None, db: Session = Depends(get_db)) 
 
 @router.get("/{entity_id}", response_model=EntityDetailResponse, summary="Read one entity: senders, categories, documents, keywords, and recap")
 def get_entity(entity_id: int, account_id: int | None = None, db: Session = Depends(get_db)) -> EntityDetailResponse:
+    entity_row = db.get(Entity, entity_id)
+    if entity_row is None or (account_id is not None and entity_row.account_id not in (None, account_id)):
+        raise HTTPException(status_code=404, detail="Entity not found")
+    # An entity belongs to one mailbox, so its counts, senders, and lists all
+    # come from that mailbox's emails.
+    account_id = entity_row.account_id
     rows = _entity_rows(db, entity_id)
     if not rows:
         raise HTTPException(status_code=404, detail="Entity not found")

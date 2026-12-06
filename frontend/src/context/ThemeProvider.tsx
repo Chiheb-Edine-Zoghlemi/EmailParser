@@ -13,7 +13,8 @@ const ThemeContext = createContext<ThemeContextValue | null>(null)
 const STORAGE_KEY = 'mailpilot-theme'
 
 function readPreference(): ThemeChoice {
-  const stored = window.localStorage.getItem(STORAGE_KEY)
+  let stored: string | null = null
+  try { stored = window.localStorage.getItem(STORAGE_KEY) } catch { stored = null } // storage blocked (private mode, policy)
   return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system'
 }
 
@@ -44,7 +45,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       theme,
       resolvedTheme,
       setTheme(nextTheme) {
-        window.localStorage.setItem(STORAGE_KEY, nextTheme)
+        try { window.localStorage.setItem(STORAGE_KEY, nextTheme) } catch { /* storage blocked: keep it for this visit */ }
         setThemeState(nextTheme)
       },
     }),

@@ -185,7 +185,7 @@ def test_user_assignment_overrides_name_match(session_factory):
         email = _email(db, "a", category="Travel")
         apply_labels(db, ("main_category",), [email.id])
 
-        assert build_mapping(db, "main_category").sources["travel"] == "user"
+        assert build_mapping(db, "main_category", None).sources["travel"] == "user"
         assert [category.name for category in email.categories] == ["Trips"]
 
 

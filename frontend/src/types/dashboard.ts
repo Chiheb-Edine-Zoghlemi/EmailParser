@@ -211,10 +211,33 @@ export interface KnowledgeConceptDetail extends KnowledgeConcept {
 
 export interface KnowledgeSection {
   section: KnowledgeSectionId
+  account_id: number | null
   concepts: KnowledgeConceptDetail[]
   discoveries: KnowledgeLabel[]
+  /** Labels the user dismissed from New discoveries. */
+  rejected: KnowledgeLabel[]
   label_count: number
   assigned_label_count: number
+}
+
+export type BulkLabelAction = 'confirm' | 'reject' | 'restore' | 'unassign'
+
+export interface BulkResult {
+  status: string
+  changed: number
+  affected_emails: number
+}
+
+export interface FacetItem {
+  name: string
+  email_count: number
+}
+
+/** Values the email filters can pick from (latest analysis of each email). */
+export interface EmailFacets {
+  categories: FacetItem[]
+  keywords: FacetItem[]
+  document_types: FacetItem[]
 }
 
 export interface EntityItem {

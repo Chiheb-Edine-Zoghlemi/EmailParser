@@ -71,6 +71,7 @@ def _apply_locally(email: Email, action: str, *, undo: bool = False) -> None:
     elif action == "trash":
         labels = [label for label in labels if label != "TRASH"] if undo else sorted({*labels, "TRASH"})
         email.is_in_inbox = "INBOX" in labels
+        email.is_trashed = not undo
     email.gmail_labels = labels
 
 

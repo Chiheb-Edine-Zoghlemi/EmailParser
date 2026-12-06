@@ -27,7 +27,8 @@ def _count(db: Session, statement) -> int:
 def get_dashboard(account_id: int | None = None, db: Session = Depends(get_db)) -> DashboardResponse:
     job_runner.reconcile_orphaned_jobs(db)
     # Every count below is limited to one mailbox when account_id is given.
-    in_account = (Email.account_id == account_id) if account_id is not None else true()
+    # Emails Cleanup moved to the trash (kept only so they can be restored) are not counted.
+    in_account = ((Email.account_id == account_id) if account_id is not None else true()) & Email.is_trashed.is_(False)
     total = _count(db, select(func.count(Email.id)).where(in_account))
 
     latest_classification = (
@@ -89,7 +90,8 @@ def get_dashboard(account_id: int | None = None, db: Session = Depends(get_db)) 
             emails_requiring_action=requires_action,
             cleanup_proposals=cleanup_count,
             unclassified_emails=max(total - classified, 0),
-            pending_knowledge_reviews=unassigned_label_count(db),
+            # New discoveries of the chosen account, or of every account.
+            pending_knowledge_reviews=unassigned_label_count(db, account_id, all_accounts=account_id is None),
             classification_coverage=round((classified / total) * 100, 1) if total else 0,
         ),
         categories=[CategorySummary.model_validate(row._mapping) for row in category_rows],

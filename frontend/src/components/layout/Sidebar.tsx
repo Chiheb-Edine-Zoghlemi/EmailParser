@@ -79,21 +79,17 @@ function StatusCard({ status, onNavigate }: { status: WorkspaceStatus; onNavigat
   )
 }
 
-/** Choose which mailbox every page shows. */
+/** Choose the mailbox every page shows (its emails, knowledge, and cleanup). */
 function AccountSwitcher({ accounts, accountId, onChoose }: { accounts: AccountSummary[]; accountId: number | null; onChoose: (accountId: number | null) => void }) {
-  const total = accounts.reduce((sum, account) => sum + account.email_count, 0)
-  const options = [
-    { id: null, label: 'All accounts', detail: total, initial: '∗' },
-    ...accounts.map((account) => ({ id: account.id, label: account.email, detail: account.email_count, initial: account.email.charAt(0).toUpperCase() })),
-  ]
+  const options = accounts.map((account) => ({ id: account.id, label: account.email, detail: account.email_count, initial: account.email.charAt(0).toUpperCase() }))
   return (
     <div className="nav-group">
-      <div className="nav-label">Accounts</div>
+      <div className="nav-label">{accounts.length === 1 ? 'Account' : 'Accounts'}</div>
       <div className="account-switcher" role="radiogroup" aria-label="Show emails from">
         {options.map((option) => {
           const selected = option.id === accountId
           return (
-            <button key={option.id ?? 'all'} type="button" role="radio" aria-checked={selected} className={`account-option ${selected ? 'account-option-active' : ''}`} onClick={() => onChoose(option.id)} title={option.label}>
+            <button key={option.id} type="button" role="radio" aria-checked={selected} className={`account-option ${selected ? 'account-option-active' : ''}`} onClick={() => onChoose(option.id)} title={option.label}>
               <span className="account-option-avatar" aria-hidden="true">{option.initial}</span>
               <span className="account-option-label">{option.label}</span>
               <span className="nav-count">{option.detail.toLocaleString()}</span>
@@ -109,14 +105,14 @@ export function Sidebar({ counts, status, accounts, accountId, onChooseAccount, 
   return (
     <>
       {mobileOpen && <Button className="sidebar-backdrop" aria-label="Close navigation" onClick={onClose} />}
-      <aside className={`sidebar ${mobileOpen ? 'sidebar-open' : ''}`} aria-label="Main navigation">
+      <aside className={`sidebar ${mobileOpen ? 'sidebar-open' : ''}`} aria-label="Sidebar">
         <div className="brand-row">
           <div className="brand-mark" aria-hidden="true"><Mail size={16} strokeWidth={2.2} /></div>
           <span className="brand-name">MailPilot</span>
           <Button className="icon-button mobile-close" onClick={onClose} aria-label="Close navigation"><X size={18} /></Button>
         </div>
 
-        <nav className="nav-groups">
+        <nav className="nav-groups" aria-label="Main navigation">
           {accounts.length > 0 && <AccountSwitcher accounts={accounts} accountId={accountId} onChoose={(id) => { onChooseAccount(id); onClose() }} />}
           {navigationGroups.map((group) => (
             <div className="nav-group" key={group.label}>

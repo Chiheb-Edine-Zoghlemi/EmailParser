@@ -10,7 +10,9 @@ Two modes:
   yet. Gemini may add a group when nothing fits. This runs automatically after
   analysis, so new emails land in the existing groups.
 
-Labels the user assigned by hand are never sent to Gemini or moved.
+Each Gmail account is organized on its own, from its own emails' labels and
+into its own concepts. Labels the user assigned by hand or rejected are never
+sent to Gemini or moved.
 """
 
 import json
@@ -38,8 +40,10 @@ from app.services.knowledge.labels import (
     concept_key,
     concept_name,
     create_concept,
+    account_ids_with_labels,
     label_stats,
     list_concepts,
+    rejected_keys,
     remove_concept,
 )
 from app.services.knowledge.resolver import normalize_concept
@@ -139,28 +143,65 @@ def _report(job_id: int | None, message: str, *, total: int | None = None, compl
     job_runner.set_progress(job_id, total_items=total, message=message, completed_delta=completed, failed_delta=failed)
 
 
+def _merge(results: list[OrganizeResult], label_type: str, mode: Mode) -> OrganizeResult:
+    merged = OrganizeResult(label_type=label_type, mode=mode, skipped=bool(results) and all(item.skipped for item in results))
+    if not results:
+        merged.skipped = True
+    for item in results:
+        merged.groups += item.groups
+        merged.assigned += item.assigned
+        merged.unassigned += item.unassigned
+        merged.created += item.created
+        merged.removed += item.removed
+        merged.failed_chunks += item.failed_chunks
+        merged.notes.extend(item.notes)
+    return merged
+
+
 def organize_labels(
     label_type: str,
     mode: Mode = "full",
     *,
+    account_id: int | None = None,
+    all_accounts: bool = False,
     job_id: int | None = None,
     track_items: bool = True,
     gemini: GeminiClient | None = None,
     session_factory: Callable[[], Session] = SessionLocal,
 ) -> OrganizeResult:
-    """Organize one label type. ``track_items`` reports per-label progress on the job."""
+    """Organize one label type for one account (or, with ``all_accounts``, each account in turn).
+
+    ``track_items`` reports per-label progress on the job.
+    """
     if label_type not in LABEL_TYPES:
         raise ValueError(f"Unknown label type: {label_type}")
+    if all_accounts:
+        with session_factory() as db:
+            accounts = account_ids_with_labels(db)
+        results = [
+            organize_labels(
+                label_type, mode, account_id=account, job_id=job_id, track_items=track_items,
+                gemini=gemini, session_factory=session_factory,
+            )
+            for account in accounts
+        ]
+        merged = _merge(results, label_type, mode)
+        if track_items and len(results) > 1:
+            _report(job_id, merged.message())
+        return merged
     if label_type == "entity":
-        return organize_entities(mode, job_id=job_id, track_items=track_items, gemini=gemini, session_factory=session_factory)
+        return organize_entities(
+            mode, account_id=account_id, job_id=job_id, track_items=track_items, gemini=gemini, session_factory=session_factory,
+        )
     gemini = gemini or GeminiClient()
     result = OrganizeResult(label_type=label_type, mode=mode)
     label = LABEL_NAMES[label_type]
 
     with session_factory() as db:
-        stats = label_stats(db, label_type)
-        mapping = build_mapping(db, label_type)
-        concepts = list_concepts(db, label_type)
+        rejected = rejected_keys(db, label_type, account_id)
+        stats = [stat for stat in label_stats(db, label_type, account_id) if stat.key not in rejected]
+        mapping = build_mapping(db, label_type, account_id)
+        concepts = list_concepts(db, label_type, account_id)
         if mode == "new" and not concepts:
             mode = result.mode = "full"  # nothing to place labels into yet
         pinned_keys = {
@@ -258,14 +299,14 @@ def organize_labels(
 
     # Step 3: save the groups and the mapping, then rewrite emails.
     with session_factory() as db:
-        concepts_by_key = {concept_key(concept): concept for concept in list_concepts(db, label_type)}
+        concepts_by_key = {concept_key(concept): concept for concept in list_concepts(db, label_type, account_id)}
         used_groups = set(chosen.values()) | ({normalize_concept(name) for name in fixed} if mode == "full" else set())
         group_concepts: dict[str, Any] = {}
         for group_key in used_groups:
             group = groups[group_key]
             concept = concepts_by_key.get(group_key)
             if concept is None:
-                concept = create_concept(db, label_type, group["name"], description=group["description"])
+                concept = create_concept(db, label_type, group["name"], account_id=account_id, description=group["description"])
                 concepts_by_key[group_key] = concept
                 result.created += 1
                 db.add(KnowledgeHistory(
@@ -280,6 +321,7 @@ def organize_labels(
             db,
             label_type,
             {stat.key: (stat.name, group_concepts[chosen[stat.key]]) for stat in targets if stat.key in chosen},
+            account_id=account_id,
             source="ai",
         )
         result.assigned = len(chosen)
@@ -298,7 +340,7 @@ def organize_labels(
                     result.removed += 1
             result.groups = len(keep_ids)
 
-        apply_labels(db, (label_type,))
+        apply_labels(db, (label_type,), _account_label_emails(db, label_type, account_id))
         db.commit()
 
     if track_items:
@@ -306,13 +348,24 @@ def organize_labels(
     return result
 
 
+def _account_label_emails(db: Session, label_type: str, account_id: int | None) -> list[int]:
+    query = (
+        select(ExtractedLabel.email_id)
+        .join(Email, Email.id == ExtractedLabel.email_id)
+        .where(ExtractedLabel.label_type == label_type)
+        .where(Email.account_id.is_(None) if account_id is None else Email.account_id == account_id)
+        .distinct()
+    )
+    return list(db.scalars(query))
+
+
 def organize_new_labels(job_id: int | None = None, *, gemini: GeminiClient | None = None) -> list[OrganizeResult]:
-    """Place unassigned labels of every type. Used after analysis; never raises."""
+    """Place unassigned labels of every type in every account. Used after analysis; never raises."""
     gemini = gemini or GeminiClient()
     results: list[OrganizeResult] = []
     for label_type in LABEL_TYPES:
         try:
-            outcome = organize_labels(label_type, "new", job_id=job_id, track_items=False, gemini=gemini)
+            outcome = organize_labels(label_type, "new", all_accounts=True, job_id=job_id, track_items=False, gemini=gemini)
         except Exception as exc:
             logger.exception("Could not organize new %s", LABEL_NAMES[label_type])
             _report(job_id, f"Analysis saved; organizing {LABEL_NAMES[label_type]} needs a retry: {str(exc)[:200]}")
@@ -361,19 +414,21 @@ def _sender_domains(db: Session, stats: list[LabelStat]) -> dict[str, list[str]]
 def organize_entities(
     mode: Mode = "full",
     *,
+    account_id: int | None = None,
     job_id: int | None = None,
     track_items: bool = True,
     gemini: GeminiClient | None = None,
     session_factory: Callable[[], Session] = SessionLocal,
 ) -> OrganizeResult:
-    """Merge duplicate entities ("full") or place new entity names ("new")."""
+    """Merge duplicate entities ("full") or place new entity names ("new") in one account."""
     gemini = gemini or GeminiClient()
     result = OrganizeResult(label_type="entity", mode=mode)
 
     with session_factory() as db:
-        stats = label_stats(db, "entity")
-        mapping = build_mapping(db, "entity")
-        concepts = list_concepts(db, "entity")
+        rejected = rejected_keys(db, "entity", account_id)
+        stats = [stat for stat in label_stats(db, "entity", account_id) if stat.key not in rejected]
+        mapping = build_mapping(db, "entity", account_id)
+        concepts = list_concepts(db, "entity", account_id)
         pinned_keys = {
             key for key, source in mapping.sources.items()
             if source == "user" or (source == "name" and mapping.concepts[key].user_defined)
@@ -391,7 +446,9 @@ def organize_entities(
             key: entity_type
             for key, entity_type in db.execute(
                 select(ExtractedLabel.normalized_name, ExtractedLabel.entity_type)
-                .where(ExtractedLabel.label_type == "entity")
+                .where(ExtractedLabel.label_type == "entity", ExtractedLabel.email_id.in_(
+                    _account_label_emails(db, "entity", account_id)
+                ))
             )
         }
         domains = _sender_domains(db, targets)
@@ -446,7 +503,7 @@ def organize_entities(
             _report(job_id, f"Organized {min(offset + len(chunk), len(targets)):,} of {len(targets):,} entity names", completed=answered, failed=len(chunk) - answered)
 
     with session_factory() as db:
-        by_key = {concept_key(concept): concept for concept in list_concepts(db, "entity")}
+        by_key = {concept_key(concept): concept for concept in list_concepts(db, "entity", account_id)}
         assignments: dict[str, tuple[str, Any]] = {}
         for stat in targets:
             if stat.key not in chosen:
@@ -455,7 +512,7 @@ def organize_entities(
             entity_key = normalize_concept(name)
             concept = by_key.get(entity_key)
             if concept is None:
-                concept = create_concept(db, "entity", name, entity_type=entity_type)
+                concept = create_concept(db, "entity", name, account_id=account_id, entity_type=entity_type)
                 by_key[entity_key] = concept
                 result.created += 1
                 db.add(KnowledgeHistory(
@@ -463,20 +520,20 @@ def organize_entities(
                     new_value=concept.name, reason=f"Created while organizing entities ({mode}).",
                 ))
             assignments[stat.key] = (stat.name, concept)
-        assign_labels(db, "entity", assignments, source="ai")
+        assign_labels(db, "entity", assignments, account_id=account_id, source="ai")
         result.assigned = len(assignments)
         result.unassigned = len(targets) - len(assignments)
 
         if mode == "full":
             # Entities that no label points to any more were merged into others.
-            mapping = build_mapping(db, "entity")
-            in_use = {mapping.concepts[stat.key].id for stat in label_stats(db, "entity") if stat.key in mapping.concepts}
+            mapping = build_mapping(db, "entity", account_id)
+            in_use = {mapping.concepts[stat.key].id for stat in label_stats(db, "entity", account_id) if stat.key in mapping.concepts}
             for concept in list(by_key.values()):
                 if concept.id not in in_use and concept.id not in protected_ids:
                     remove_concept(db, "entity", concept, action="removed_by_ai_organization", reason="Merged into another entity.")
                     result.removed += 1
-        result.groups = len(list_concepts(db, "entity"))
-        apply_labels(db, ("entity",))
+        result.groups = len(list_concepts(db, "entity", account_id))
+        apply_labels(db, ("entity",), _account_label_emails(db, "entity", account_id))
         db.commit()
 
     if track_items:

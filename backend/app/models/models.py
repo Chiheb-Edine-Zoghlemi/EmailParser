@@ -3,7 +3,6 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     Boolean,
-    DateTime,
     Float,
     ForeignKey,
     Index,
@@ -18,6 +17,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
+from app.database.types import UTCDateTime
 
 
 email_categories = Table(
@@ -56,7 +56,7 @@ cleanup_proposal_emails = Table(
 
 
 class TimestampMixin:
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now())
 
 
 class GmailAccount(Base, TimestampMixin):
@@ -82,8 +82,8 @@ class MailThread(Base, TimestampMixin):
     gmail_thread_id: Mapped[str] = mapped_column(String(160), index=True)
     subject: Mapped[str | None] = mapped_column(String(998))
     message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    first_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_message_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    last_message_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     emails: Mapped[list["Email"]] = relationship(back_populates="thread")
 
 
@@ -121,10 +121,13 @@ class Email(Base, TimestampMixin):
     subject: Mapped[str] = mapped_column(String(998), default="", nullable=False)
     body_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
     body_html: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
-    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     snippet: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     is_read: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     is_in_inbox: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Moved to the Gmail trash by a Cleanup action that can still be undone;
+    # kept (with its analysis) but hidden from the archive views.
+    is_trashed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False, index=True)
     has_attachments: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     gmail_labels: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     content_hash: Mapped[str | None] = mapped_column(String(64))
@@ -134,12 +137,13 @@ class Email(Base, TimestampMixin):
     list_id: Mapped[str | None] = mapped_column(String(300))
     sync_generation: Mapped[str | None] = mapped_column(String(36), index=True)
     ai_processed_hash: Mapped[str | None] = mapped_column(String(64))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now(), onupdate=func.now())
 
     thread: Mapped["MailThread | None"] = relationship(back_populates="emails")
     sender: Mapped["Sender | None"] = relationship(back_populates="emails")
     classifications: Mapped[list["Classification"]] = relationship(
-        back_populates="email", cascade="all, delete-orphan", order_by="Classification.created_at.desc()"
+        # Newest first by id: several analyses or corrections can share one second.
+        back_populates="email", cascade="all, delete-orphan", order_by="Classification.id.desc()"
     )
     attachments: Mapped[list["Attachment"]] = relationship(back_populates="email", cascade="all, delete-orphan")
     categories: Mapped[list["Category"]] = relationship(secondary=email_categories, back_populates="emails")
@@ -167,7 +171,7 @@ class Classification(Base, TimestampMixin):
     confidence: Mapped[float | None] = mapped_column(Float)
     requires_action: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     requires_reply: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline: Mapped[datetime | None] = mapped_column(UTCDateTime())
     summary: Mapped[str | None] = mapped_column(Text)
     reasoning: Mapped[str | None] = mapped_column(Text)
     recommendation: Mapped[str | None] = mapped_column(Text)
@@ -179,9 +183,11 @@ class Classification(Base, TimestampMixin):
 
 class Category(Base, TimestampMixin):
     __tablename__ = "categories"
-    __table_args__ = (UniqueConstraint("parent_id", "normalized_name", name="uq_category_parent_name"),)
+    # Each mailbox has its own list: the same name can exist once per account.
+    __table_args__ = (Index("uq_categories_account_name", "account_id", "normalized_name", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     description: Mapped[str | None] = mapped_column(Text)
@@ -199,10 +205,12 @@ class Category(Base, TimestampMixin):
 
 class Entity(Base, TimestampMixin):
     __tablename__ = "entities"
+    __table_args__ = (Index("uq_entities_account_name", "account_id", "normalized_name", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    normalized_name: Mapped[str] = mapped_column(String(220), unique=True, index=True)
+    normalized_name: Mapped[str] = mapped_column(String(220), index=True)
     entity_type: Mapped[str] = mapped_column(String(40), default="company", nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     # Created or edited by the user: AI organization keeps it and never renames it.
@@ -211,17 +219,19 @@ class Entity(Base, TimestampMixin):
     recap: Mapped[str | None] = mapped_column(Text)
     recap_reasons: Mapped[list[dict] | None] = mapped_column(JSON)
     recap_email_count: Mapped[int | None] = mapped_column(Integer)
-    recap_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recap_generated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     emails: Mapped[list["Email"]] = relationship(secondary=email_entities, back_populates="entities")
     senders: Mapped[list["Sender"]] = relationship(back_populates="entity")
 
 
 class Keyword(Base, TimestampMixin):
     __tablename__ = "keywords"
+    __table_args__ = (Index("uq_keywords_account_name", "account_id", "normalized_keyword", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     keyword: Mapped[str] = mapped_column(String(100), nullable=False)
-    normalized_keyword: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    normalized_keyword: Mapped[str] = mapped_column(String(120), index=True)
     keyword_type: Mapped[str] = mapped_column(String(40), default="topic", nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
@@ -230,10 +240,12 @@ class Keyword(Base, TimestampMixin):
 
 class DocumentType(Base, TimestampMixin):
     __tablename__ = "document_types"
+    __table_args__ = (Index("uq_document_types_account_name", "account_id", "normalized_name", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    normalized_name: Mapped[str] = mapped_column(String(140), unique=True, index=True)
+    normalized_name: Mapped[str] = mapped_column(String(140), index=True)
     description: Mapped[str | None] = mapped_column(Text)
     user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
 
@@ -261,6 +273,19 @@ class ExtractedLabel(Base, TimestampMixin):
     email: Mapped["Email"] = relationship(back_populates="extracted_labels")
 
 
+class RejectedLabel(Base, TimestampMixin):
+    """A raw label the user dismissed: it leaves New discoveries and AI organization skips it."""
+
+    __tablename__ = "rejected_labels"
+    __table_args__ = (Index("uq_rejected_labels", "account_id", "label_type", "normalized_name", unique=True),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
+    label_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    name: Mapped[str] = mapped_column(String(220), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(240), nullable=False)
+
+
 class Attachment(Base, TimestampMixin):
     __tablename__ = "attachments"
 
@@ -276,10 +301,13 @@ class Attachment(Base, TimestampMixin):
 
 
 class ConceptAlias(Base, TimestampMixin):
+    """A raw label pointed at a concept, within the concept's own account."""
+
     __tablename__ = "concept_aliases"
     __table_args__ = (UniqueConstraint("concept_type", "concept_id", "alias", name="uq_concept_alias"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
     concept_type: Mapped[str] = mapped_column(String(40), index=True)
     concept_id: Mapped[int] = mapped_column(Integer, index=True)
     alias: Mapped[str] = mapped_column(String(220), nullable=False)
@@ -315,7 +343,7 @@ class KnowledgeCandidate(Base, TimestampMixin):
     confidence: Mapped[float | None] = mapped_column(Float)
     evidence: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(24), default="pending_review", nullable=False)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class KnowledgeHistory(Base, TimestampMixin):
@@ -370,7 +398,7 @@ class CleanupProposal(Base, TimestampMixin):
     entity_id: Mapped[int | None] = mapped_column(ForeignKey("entities.id", ondelete="SET NULL"))
     # newsletter or promotions
     kind: Mapped[str] = mapped_column(String(32), default="promotions", server_default="promotions", nullable=False)
-    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    snoozed_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     emails: Mapped[list["Email"]] = relationship(secondary=cleanup_proposal_emails)
 
 
@@ -399,7 +427,7 @@ class CleanupRule(Base, TimestampMixin):
     action: Mapped[str] = mapped_column(String(20), nullable=False)
     min_age_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     applied_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
@@ -415,7 +443,7 @@ class ActionHistory(Base, TimestampMixin):
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     # One user action (or rule run) over many emails shares a batch id, so it can be undone together.
     batch_id: Mapped[str | None] = mapped_column(String(36), index=True)
-    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    undone_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class UserRule(Base, TimestampMixin):
@@ -444,13 +472,13 @@ class SyncState(Base):
     incremental_sync_start_history_id: Mapped[str | None] = mapped_column(String(100))
     incremental_sync_page_token: Mapped[str | None] = mapped_column(Text)
     incremental_sync_latest_history_id: Mapped[str | None] = mapped_column(String(100))
-    last_successful_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_successful_sync_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(32), default="disconnected", nullable=False)
     # Outcome of the latest import attempt, shown per account in Settings.
-    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_result: Mapped[str | None] = mapped_column(Text)
     last_error: Mapped[str | None] = mapped_column(Text)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now(), onupdate=func.now())
 
 
 class ProcessingJob(Base, TimestampMixin):
@@ -464,8 +492,8 @@ class ProcessingJob(Base, TimestampMixin):
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     message: Mapped[str | None] = mapped_column(Text)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class AppSetting(Base):
@@ -473,4 +501,4 @@ class AppSetting(Base):
 
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     value: Mapped[int] = mapped_column(Integer, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now(), onupdate=func.now())

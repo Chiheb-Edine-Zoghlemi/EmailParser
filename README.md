@@ -38,14 +38,23 @@ AI/knowledge workflow are implemented:
   merges duplicates, and reassigns all emails. After each analysis, new labels
   are placed into the existing list automatically. Concepts you created or
   edited, and labels you assigned by hand, are never changed by the AI.
-- Knowledge Center tabs for categories, keywords, and document types, each with
-  collapsible **New discoveries** (unassigned labels) and concept lists that you
-  can add to, rename, remove, and reassign labels in.
+- Knowledge is **per account**: every Gmail account has its own categories,
+  keywords, document types, entities, and aliases (each starts with the
+  starter categories and document types). A label in one mailbox never maps
+  onto, or creates, a concept of another.
+- Knowledge Center tabs for categories, keywords, document types, and entities.
+  **New discoveries** is a table of unassigned labels with multi-select and
+  select-all: confirm them (each becomes its own concept), add them to an
+  existing concept, or reject them (rejected labels leave New discoveries and
+  AI organization until restored). The concept list is an editable table:
+  click a name or description to edit it in place, and delete one, several,
+  or all selected concepts (their labels return to New discoveries).
 - Several Gmail accounts can be connected. Settings lists each account with
   its email count and import status, and can import, continue, fully refresh,
   or remove each one (removing deletes that account's emails from the archive,
   never from Gmail). Each account has its own sign-in token and import
-  position. An account picker in the top bar limits every page to one account.
+  position. The account chosen in the sidebar (remembered between visits)
+  limits every page, and every Knowledge Center change, to that account.
 - Entities (companies, brands, people, services, organizations) go through the
   same raw-label pipeline as categories and keywords, with an Entities tab in
   the Knowledge Center. Organizing entities only merges names of the same thing
@@ -199,7 +208,8 @@ frontend-only and is never written to SQLite.
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | Check API and SQLite availability |
 | `GET` | `/api/v1/dashboard` | Read archive statistics, categories, sync time, and latest job |
-| `GET` | `/api/v1/emails` | Search and filter the local archive (query, sender, category, keyword, read state, attachments, date, scores, page) |
+| `GET` | `/api/v1/emails` | Search and filter the local archive (query, sender, read state, attachments, date, scores, page; `category`, `keyword`, and `document_type` match exact names and can be repeated to match any of several) |
+| `GET` | `/api/v1/emails/facets` | Categories, keywords, and document types in use, with email counts (the filter pick lists) |
 | `GET` | `/api/v1/emails/{id}` | Read local message body, attachment metadata, extraction, and classification history |
 | `GET` | `/api/v1/gmail/status` | Read local Gmail connection status |
 | `GET` | `/api/v1/emails/{id}/attachments/{attachment_id}` | Open (or with `?download=true` download) an attachment, fetched from Gmail |
@@ -215,7 +225,9 @@ frontend-only and is never written to SQLite.
 | `GET` | `/api/v1/knowledge/sections/{section}` | List a section's concepts with their raw labels, plus new discoveries (`categories`, `keywords`, `documents`, `entities`) |
 | `POST` | `/api/v1/knowledge/sections/{section}/organize` | Group raw labels with Gemini (`{"mode": "full"}` to rebuild, `"new"` to place unassigned labels only) |
 | `POST` | `/api/v1/knowledge/sections/{section}/labels` | Assign a raw label to a concept, to a new concept, or back to new discoveries |
+| `POST` | `/api/v1/knowledge/sections/{section}/labels/bulk` | `{"action": "confirm" \| "reject" \| "restore" \| "unassign", "labels": [...], "concept_id": null}` for many labels at once |
 | `POST`, `PATCH`, `DELETE` | `/api/v1/knowledge/concepts/{section}[/{id}]` | Add, rename, or remove a concept |
+| `POST` | `/api/v1/knowledge/concepts/{section}/bulk-delete` | Remove several concepts (`{"concept_ids": [...]}`) |
 | `GET` | `/api/v1/knowledge/candidates?concept_type=entity` | List entities awaiting review |
 | `POST` | `/api/v1/knowledge/candidates/{id}/review` | Create, merge, or reject a candidate |
 | `GET` | `/api/v1/entities` | List entities with email, sender, and unread counts and aliases |
@@ -223,8 +235,10 @@ frontend-only and is never written to SQLite.
 | `POST` | `/api/v1/entities/{id}/recap` | Write or refresh the AI recap of why you receive these emails |
 | `POST` | `/api/v1/emails/{id}/feedback` | Save a user correction |
 
-Read endpoints for emails, the dashboard, explorers, entities, Knowledge
-sections, and cleanup accept `?account_id=` to limit results to one account.
+Endpoints for emails, the dashboard, explorers, entities, Knowledge, and
+cleanup accept `?account_id=` to limit results to one account (the frontend
+sends it on every request). Knowledge endpoints need it when several accounts
+are connected; with one account it is optional.
 
 The frontend API client is in `frontend/src/services/api.ts`. SQLite is only
 accessed by the backend. CORS is limited to the local Vite origin by default.
@@ -296,3 +310,4 @@ days); every action can be undone for 30 days and nothing is deleted for good.
 kept cleanup allowed for existing accounts. Full refresh rebuilds only the local
 archive from Gmail. Newsletter headers are read during import, so run a full
 refresh once to fill them in for emails imported earlier.
+
