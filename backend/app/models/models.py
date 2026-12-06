@@ -68,6 +68,8 @@ class GmailAccount(Base, TimestampMixin):
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False)
     # OAuth token file, relative to the project root unless absolute.
     token_file: Mapped[str] = mapped_column(String(500), nullable=False)
+    # The user allowed cleanup actions (archive, mark read, trash) for this mailbox.
+    allow_modifications: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
 
 
 class MailThread(Base, TimestampMixin):
@@ -126,6 +128,10 @@ class Email(Base, TimestampMixin):
     has_attachments: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     gmail_labels: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     content_hash: Mapped[str | None] = mapped_column(String(64))
+    # Newsletter headers: how to unsubscribe and which mailing list sent it.
+    list_unsubscribe: Mapped[str | None] = mapped_column(Text)
+    list_unsubscribe_one_click: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    list_id: Mapped[str | None] = mapped_column(String(300))
     sync_generation: Mapped[str | None] = mapped_column(String(36), index=True)
     ai_processed_hash: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -184,6 +190,8 @@ class Category(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
     # Created or edited by the user: AI organization keeps it and never renames it.
     user_defined: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    # Emails in this category are never suggested for cleanup.
+    protected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     parent: Mapped["Category | None"] = relationship(remote_side="Category.id", back_populates="children")
     children: Mapped[list["Category"]] = relationship(back_populates="parent")
     emails: Mapped[list["Email"]] = relationship(secondary=email_categories, back_populates="categories")
@@ -357,7 +365,42 @@ class CleanupProposal(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(32), default="proposed", nullable=False, index=True)
     # Each group belongs to one mailbox, so archiving uses that account's access.
     account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
+    # Who the group is about: "entity:<id>" or "address:<email>".
+    sender_key: Mapped[str | None] = mapped_column(String(400), index=True)
+    entity_id: Mapped[int | None] = mapped_column(ForeignKey("entities.id", ondelete="SET NULL"))
+    # newsletter or promotions
+    kind: Mapped[str] = mapped_column(String(32), default="promotions", server_default="promotions", nullable=False)
+    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     emails: Mapped[list["Email"]] = relationship(secondary=cleanup_proposal_emails)
+
+
+class CleanupExclusion(Base, TimestampMixin):
+    """A sender the user never wants suggested for cleanup."""
+
+    __tablename__ = "cleanup_exclusions"
+    __table_args__ = (UniqueConstraint("account_id", "sender_key", name="uq_cleanup_exclusion"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"))
+    sender_key: Mapped[str] = mapped_column(String(400), nullable=False)
+    label: Mapped[str] = mapped_column(String(300), nullable=False)
+
+
+class CleanupRule(Base, TimestampMixin):
+    """"Always do this": applied to matching emails after every import."""
+
+    __tablename__ = "cleanup_rules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("gmail_accounts.id", ondelete="CASCADE"), index=True)
+    sender_key: Mapped[str] = mapped_column(String(400), nullable=False)
+    label: Mapped[str] = mapped_column(String(300), nullable=False)
+    # archive, mark_read, or trash
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    min_age_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    applied_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class ActionHistory(Base, TimestampMixin):
@@ -370,6 +413,9 @@ class ActionHistory(Base, TimestampMixin):
     result: Mapped[str] = mapped_column(String(40), default="pending", nullable=False)
     approved_by_user: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # One user action (or rule run) over many emails shares a batch id, so it can be undone together.
+    batch_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class UserRule(Base, TimestampMixin):

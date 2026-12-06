@@ -82,12 +82,11 @@ read from the attachment's text rather than guessed from the email body.
 
 ## Read from email headers (no AI, no cost)
 
-### Unsubscribe link and mailing list
+### Unsubscribe link and mailing list (done)
 
-The `List-Unsubscribe` and `List-Id` headers.
-
-- **One-click unsubscribe** suggestions in the Cleanup Center.
-- Grouping newsletters by mailing list rather than by sender address.
+The `List-Unsubscribe` and `List-Id` headers now drive Cleanup: newsletter
+detection and one-click unsubscribe. Still open: grouping newsletters by
+mailing list rather than by sender.
 
 ### Reply status
 

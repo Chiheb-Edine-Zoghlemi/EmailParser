@@ -6,6 +6,8 @@ from sqlalchemy import select
 from app.database.session import SessionLocal
 from app.models import GmailAccount, SyncState
 from app.schemas.dashboard import GmailStatusResponse, JobStartResponse, StartSyncRequest
+from app.services.cleanup.actions import run_rules
+from app.services.cleanup.recommendations import scan_archive_promotions
 from app.services.gmail.accounts import connect_account
 from app.services.gmail.auth import credentials_file, has_saved_token, token_path_for
 from app.services.gmail.sync import GmailSyncService
@@ -28,17 +30,37 @@ def _import_emails(job_id: int, account_ids: list[int], full_resync: bool, conti
             job_runner.set_progress(job_id, message=f"Importing {email} ({index + 1} of {len(account_ids)})")
         try:
             GmailSyncService(account_id=account_id).run(job_id, force_full=full_resync, continue_sync=continue_sync)
+            _run_cleanup_rules(job_id, account_id)
         except Exception as exc:
             if len(account_ids) == 1 or isinstance(exc, JobPaused):
                 raise
             logger.exception("Import failed for account %s", account_id)
             failures.append(f"{email}: {str(exc)[:160]}")
     with SessionLocal() as db:
+        scan_archive_promotions(db, account_ids)
         pending = pending_analysis_count(db)
     message = f"Import finished. {pending:,} emails are waiting for analysis." if pending else "Import finished. Every email is analyzed."
     if failures:
         raise RuntimeError(f"{message} Some accounts failed: " + "; ".join(failures))
     job_runner.set_progress(job_id, message=message)
+
+
+def _run_cleanup_rules(job_id: int, account_id: int) -> None:
+    """Apply the account's \"always do this\" cleanup rules; never fails the import."""
+    with SessionLocal() as db:
+        account = db.get(GmailAccount, account_id)
+        if account is None or not account.allow_modifications:
+            return
+        try:
+            applied = run_rules(db, account_id)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.exception("Cleanup rules failed for account %s", account_id)
+            job_runner.set_progress(job_id, message=f"Imported; cleanup rules need a retry: {str(exc)[:160]}")
+            return
+    if applied:
+        job_runner.set_progress(job_id, message=f"Cleanup rules handled {applied:,} emails for {account.email}")
 
 
 @router.get("/status", response_model=GmailStatusResponse, summary="Read whether any Gmail account is connected")

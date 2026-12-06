@@ -1,4 +1,4 @@
-import type { AccountSummary, CleanupHistoryItem, CleanupProposal, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
+import type { AccountSummary, CleanupAction, CleanupActionResult, CleanupBatch, CleanupDismissed, CleanupEmailSample, CleanupProposal, CleanupRule, DashboardResponse, EmailDetail, EmailSearchResponse, EntityDetail, EntityItem, EntityRecap, ExplorerResponse, GmailStatusResponse, JobStartResponse, JobSummary, KnowledgeCandidate, KnowledgeConcept, KnowledgeSection, KnowledgeSectionId, KnowledgeSummary } from '../types/dashboard'
 import type { SettingsStatusResponse } from '../types/settings'
 
 const API_BASE = '/api/v1'
@@ -87,10 +87,21 @@ export const api = {
   emailDetail: (emailId: number, signal?: AbortSignal) => request<EmailDetail>(`/emails/${emailId}`, { signal }),
   explorer: (kind: ExplorerResponse['kind'], signal?: AbortSignal) => request<ExplorerResponse>(`/explorers/${kind}`, { signal }),
   cleanupProposals: (signal?: AbortSignal) => request<{ items: CleanupProposal[] }>('/cleanup/proposals', { signal }),
-  scanCleanup: () => request<{ created: number; message: string }>('/cleanup/scan', { method: 'POST' }),
-  dismissCleanup: (proposalId: number) => request<{ proposal_id: number; status: string; message: string }>(`/cleanup/proposals/${proposalId}/dismiss`, { method: 'POST' }),
-  archiveCleanup: (proposalId: number) => request<{ proposal_id: number; status: string; succeeded: number; failed: number; message: string }>(`/cleanup/proposals/${proposalId}/archive`, { method: 'POST' }),
-  cleanupHistory: (signal?: AbortSignal) => request<{ items: CleanupHistoryItem[] }>('/cleanup/history', { signal }),
+  cleanupEmails: (proposalId: number, signal?: AbortSignal) => request<CleanupEmailSample[]>(`/cleanup/proposals/${proposalId}/emails`, { signal }),
+  scanCleanup: () => request<{ created: number; updated: number; message: string }>('/cleanup/scan', { method: 'POST' }),
+  applyCleanup: (proposalId: number, action: CleanupAction, emailIds?: number[]) => request<CleanupActionResult>(`/cleanup/proposals/${proposalId}/apply`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, email_ids: emailIds ?? null }) }),
+  unsubscribe: (proposalId: number) => request<{ method: 'one_click' | 'link' | 'mailto'; url: string; message: string }>(`/cleanup/proposals/${proposalId}/unsubscribe`, { method: 'POST' }),
+  snoozeCleanup: (proposalId: number) => request<{ status: string; message: string }>(`/cleanup/proposals/${proposalId}/snooze`, { method: 'POST' }),
+  neverCleanup: (proposalId: number) => request<{ status: string; message: string }>(`/cleanup/proposals/${proposalId}/never`, { method: 'POST' }),
+  cleanupDismissed: (signal?: AbortSignal) => request<{ items: CleanupDismissed[] }>('/cleanup/dismissed', { signal }),
+  restoreCleanup: (kind: CleanupDismissed['kind'], id: number) => request<{ status: string; message: string }>(`/cleanup/dismissed/${kind}/${id}/restore`, { method: 'POST' }),
+  createCleanupRule: (proposalId: number, action: CleanupAction, minAgeDays = 30) => request<CleanupRule>(`/cleanup/proposals/${proposalId}/rule`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, min_age_days: minAgeDays }) }),
+  cleanupRules: (signal?: AbortSignal) => request<CleanupRule[]>('/cleanup/rules', { signal }),
+  updateCleanupRule: (ruleId: number, changes: Partial<Pick<CleanupRule, 'enabled' | 'action' | 'min_age_days'>>) => request<CleanupRule>(`/cleanup/rules/${ruleId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(changes) }),
+  deleteCleanupRule: (ruleId: number) => request<{ status: string }>(`/cleanup/rules/${ruleId}`, { method: 'DELETE' }),
+  cleanupHistory: (signal?: AbortSignal) => request<{ items: CleanupBatch[] }>('/cleanup/history', { signal }),
+  undoCleanup: (batchId: string) => request<{ status: string; restored: number }>(`/cleanup/history/${batchId}/undo`, { method: 'POST' }),
+  setCleanupAccess: (accountId: number, allow: boolean) => request<{ job_id?: number; status?: string }>(`/accounts/${accountId}/cleanup-access`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allow }) }),
   knowledgeSummary: (signal?: AbortSignal) => request<KnowledgeSummary>('/knowledge/summary', { signal }),
   knowledgeSection: (section: KnowledgeSectionId, signal?: AbortSignal) => request<KnowledgeSection>(`/knowledge/sections/${section}`, { signal }),
   organizeKnowledge: (section: KnowledgeSectionId, mode: OrganizeMode) => request<JobStartResponse>(`/knowledge/sections/${section}/organize`, {
@@ -108,7 +119,7 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(concept),
   }),
-  updateKnowledgeConcept: (section: KnowledgeConceptSection, id: number, concept: { name: string; description?: string | null; entity_type?: string | null }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}/${id}`, {
+  updateKnowledgeConcept: (section: KnowledgeConceptSection, id: number, concept: { name?: string; description?: string | null; entity_type?: string | null; protected?: boolean }) => request<KnowledgeConcept>(`/knowledge/concepts/${section}/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(concept),

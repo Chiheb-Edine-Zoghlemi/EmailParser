@@ -167,7 +167,9 @@ def organize_labels(
             key for key, source in mapping.sources.items()
             if source == "user" or (source == "name" and mapping.concepts[key].user_defined)
         }
-        protected_ids = {concept.id for concept in concepts if concept.user_defined}
+        # Kept as they are: concepts the user created or edited, categories
+        # protected from cleanup, and concepts the user pinned labels to.
+        protected_ids = {concept.id for concept in concepts if concept.user_defined or getattr(concept, "protected", False)}
         protected_ids.update(mapping.concepts[key].id for key in pinned_keys)
         fixed = [concept_name(concept) for concept in concepts if concept.id in protected_ids]
         existing = [{"name": concept_name(concept), "description": concept.description} for concept in concepts]

@@ -139,6 +139,7 @@ def knowledge_section(section: str, account_id: int | None = None, db: Session =
             email_count=len(emails_by_concept.get(concept.id, ())),
             user_defined=concept.user_defined,
             entity_type=getattr(concept, "entity_type", None),
+            protected=getattr(concept, "protected", None),
             labels=labels_by_concept.get(concept.id, []),
         )
         for concept in list_concepts(db, label_type)
@@ -292,6 +293,8 @@ def update_section_concept(
         concept.description = request.description
     if request.entity_type is not None and label_type == "entity":
         concept.entity_type = _entity_type(request.entity_type)
+    if request.protected is not None and label_type == "main_category":
+        concept.protected = request.protected
     concept.user_defined = True
     db.commit()
     return KnowledgeConceptResponse(
@@ -301,6 +304,7 @@ def update_section_concept(
         email_count=len(concept_email_ids(db, label_type, concept)),
         user_defined=True,
         entity_type=getattr(concept, "entity_type", None),
+        protected=getattr(concept, "protected", None),
     )
 
 

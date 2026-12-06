@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.database.session import get_db
-from app.models import AppSetting, SyncState
+from app.models import AppSetting, GmailAccount, SyncState
 from app.schemas.settings import AISettingsUpdate, SettingsStatusResponse
 from app.services.intelligence.classification import pending_analysis_count
 from app.services.jobs import job_runner
@@ -29,7 +30,8 @@ def settings_status(db: Session = Depends(get_db)) -> SettingsStatusResponse:
     return SettingsStatusResponse(
         gemini_configured=bool(settings.gemini_api_key),
         gemini_model=settings.gemini_model or None,
-        gmail_modifications_enabled=settings.enable_gmail_modifications,
+        # Cleanup actions are allowed per account now; true when any account allows them.
+        gmail_modifications_enabled=db.scalar(select(GmailAccount.id).where(GmailAccount.allow_modifications.is_(True)).limit(1)) is not None,
         email_batch_size=settings.email_batch_size,
         ai_batch_size=get_ai_batch_size(db),
         auto_create_entities=settings.auto_create_entities,

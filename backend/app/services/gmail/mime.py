@@ -60,6 +60,10 @@ class ParsedMessage:
     gmail_labels: list[str]
     attachments: list[ParsedAttachment]
     content_hash: str
+    # Newsletter headers (RFC 2369 / RFC 8058).
+    list_unsubscribe: str | None = None
+    list_unsubscribe_one_click: bool = False
+    list_id: str | None = None
 
 
 def _decode_header(value: str | None) -> str:
@@ -193,6 +197,9 @@ def parse_gmail_message(message: dict[str, Any]) -> ParsedMessage:
     labels = sorted(set(message.get("labelIds") or []))
     subject = header_values.get("subject", "")
     digest_input = "\n".join((sender_email, subject, body)).encode("utf-8", errors="replace")
+    list_unsubscribe = header_values.get("list-unsubscribe", "").strip() or None
+    one_click = "one-click" in header_values.get("list-unsubscribe-post", "").casefold()
+    list_id = header_values.get("list-id", "").strip()[:300] or None
     return ParsedMessage(
         gmail_id=str(message.get("id") or ""),
         gmail_thread_id=message.get("threadId"),
@@ -209,4 +216,7 @@ def parse_gmail_message(message: dict[str, Any]) -> ParsedMessage:
         gmail_labels=labels,
         attachments=attachments,
         content_hash=hashlib.sha256(digest_input).hexdigest(),
+        list_unsubscribe=list_unsubscribe[:4000] if list_unsubscribe else None,
+        list_unsubscribe_one_click=one_click and bool(list_unsubscribe),
+        list_id=list_id,
     )

@@ -30,36 +30,84 @@ export interface ExplorerResponse {
   items: ExplorerItem[]
 }
 
+export type CleanupAction = 'archive' | 'mark_read' | 'trash'
+
 export interface CleanupEmailSample {
   id: number
   subject: string
   sender_name: string | null
   sender_email: string
   received_at: string | null
-  importance_score: number
+  is_read: boolean
 }
 
 export interface CleanupProposal {
   id: number
   group_name: string
-  reason: string
-  recommended_action: string
-  confidence: number | null
+  /** newsletter or promotions */
+  kind: string
   status: string
+  account_id: number | null
+  account_email: string | null
+  /** The account allows cleanup actions and its sign-in carries the permission. */
+  can_modify: boolean
   email_count: number
+  unread_count: number
+  /** Percent of the account's inbox. */
+  inbox_share: number
+  recent_opened: number
+  recent_total: number
+  addresses: string[]
+  can_unsubscribe: boolean
+  one_click_unsubscribe: boolean
+  entity_id: number | null
   samples: CleanupEmailSample[]
-  sender_email: string | null
 }
 
-export interface CleanupHistoryItem {
-  id: number
-  proposal_id: number | null
-  email_id: number | null
+export interface CleanupActionResult {
+  proposal_id: number
+  status: string
+  batch_id: string | null
+  succeeded: number
+  skipped: number
+  failed: number
+  message: string
+}
+
+export interface CleanupBatch {
+  batch_id: string
   action: string
-  result: string
-  approved_by_user: boolean
+  group_name: string | null
+  account_email: string | null
+  by_rule: boolean
+  succeeded: number
+  failed: number
   created_at: string
-  details: Record<string, unknown>
+  undone_at: string | null
+  can_undo: boolean
+  subjects: string[]
+}
+
+export interface CleanupRule {
+  id: number
+  label: string
+  account_id: number | null
+  account_email: string | null
+  action: CleanupAction
+  min_age_days: number
+  enabled: boolean
+  applied_count: number
+  last_run_at: string | null
+  created_at: string | null
+}
+
+export interface CleanupDismissed {
+  id: number
+  kind: 'never' | 'snoozed'
+  label: string
+  account_email: string | null
+  until: string | null
+  created_at: string | null
 }
 
 export interface JobSummary {
@@ -97,6 +145,10 @@ export interface AccountSummary {
   status: string
   last_successful_sync_at: string | null
   resume_available: boolean
+  /** The user allowed cleanup actions for this account. */
+  allow_modifications: boolean
+  /** Allowed, and the saved sign-in carries the permission. */
+  can_modify: boolean
   email_count: number
   unread_count: number
   created_at: string | null
@@ -138,6 +190,8 @@ export interface KnowledgeConcept {
   user_defined: boolean
   /** Entities only: company, person, ... */
   entity_type?: string | null
+  /** Categories only: never suggested for cleanup. */
+  protected?: boolean | null
 }
 
 export interface KnowledgeLabel {

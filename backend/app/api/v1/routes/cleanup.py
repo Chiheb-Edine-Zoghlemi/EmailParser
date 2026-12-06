@@ -1,198 +1,329 @@
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from googleapiclient.errors import HttpError
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.config import get_settings
 from app.database.session import get_db
-from app.models import ActionHistory, CleanupProposal, Email
-from app.models.models import CleanupProposal as CleanupProposalModel
+from app.models import ActionHistory, CleanupExclusion, CleanupProposal, CleanupRule, Email, GmailAccount
 from app.schemas.cleanup import (
     CleanupActionResponse,
+    CleanupApplyRequest,
+    CleanupBatch,
+    CleanupDismissedItem,
+    CleanupDismissedResponse,
     CleanupEmailSample,
-    CleanupHistoryItem,
     CleanupHistoryResponse,
     CleanupProposalItem,
     CleanupProposalList,
+    CleanupRuleItem,
+    CleanupRuleRequest,
+    CleanupRuleUpdate,
     CleanupScanResponse,
+    CleanupUnsubscribeResponse,
 )
-from app.services.cleanup.recommendations import MIN_AGE_DAYS, is_protected_email, scan_archive_promotions
-from app.services.gmail.auth import GmailAuthenticationError, GMAIL_MODIFY_SCOPE, build_client, load_credentials
+from app.services.cleanup.actions import ACTIONS, UNDO_DAYS, apply_action, undo_batch, unsubscribe
+from app.services.cleanup.recommendations import OPEN_STATUSES, RECENT_WINDOW, SNOOZE_DAYS, emails_for_key, scan_archive_promotions
+from app.services.gmail.auth import GmailAuthenticationError, token_has_modify_scope
 
 router = APIRouter(prefix="/cleanup", tags=["cleanup"])
 
 
-def _proposal_item(proposal: CleanupProposal) -> CleanupProposalItem:
-    emails = sorted(proposal.emails, key=lambda email: (email.received_at is None, email.received_at), reverse=True)
-    samples = []
-    for email in emails[:3]:
-        latest = max(email.classifications, key=lambda item: item.id, default=None)
-        samples.append(CleanupEmailSample(
-            id=email.id,
-            subject=email.subject or "(no subject)",
-            sender_name=email.sender_name,
-            sender_email=email.sender_email,
-            received_at=email.received_at,
-            importance_score=latest.importance_score if latest else 0,
-        ))
-    return CleanupProposalItem(
-        id=proposal.id,
-        group_name=proposal.group_name,
-        reason=proposal.reason,
-        recommended_action=proposal.recommended_action,
-        confidence=proposal.confidence,
-        status=proposal.status,
-        email_count=len(emails),
-        samples=samples,
-        sender_email=emails[0].sender_email if emails else None,
+def _sample(email: Email) -> CleanupEmailSample:
+    return CleanupEmailSample(
+        id=email.id, subject=email.subject or "(no subject)", sender_name=email.sender_name,
+        sender_email=email.sender_email, received_at=email.received_at, is_read=email.is_read,
     )
 
 
-@router.get("/proposals", response_model=CleanupProposalList, summary="List pending local cleanup recommendations")
+def _newest_first(emails: list[Email]) -> list[Email]:
+    return sorted(emails, key=lambda email: (email.received_at is None, email.received_at), reverse=True)
+
+
+def _open_proposal(db: Session, proposal_id: int) -> CleanupProposal:
+    proposal = db.scalar(select(CleanupProposal).where(CleanupProposal.id == proposal_id).options(selectinload(CleanupProposal.emails)))
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Cleanup suggestion not found")
+    if proposal.status not in OPEN_STATUSES:
+        raise HTTPException(status_code=409, detail="This suggestion is no longer open. Run a new scan.")
+    return proposal
+
+
+def _account(db: Session, account_id: int | None) -> GmailAccount:
+    account = db.get(GmailAccount, account_id) if account_id is not None else None
+    if account is None:
+        raise HTTPException(status_code=409, detail="This suggestion has no connected account. Run a new scan.")
+    return account
+
+
+@router.get("/proposals", response_model=CleanupProposalList, summary="List open cleanup suggestions, biggest first")
 def list_proposals(account_id: int | None = None, db: Session = Depends(get_db)) -> CleanupProposalList:
-    query = select(CleanupProposalModel).where(CleanupProposalModel.status.in_(("proposed", "awaiting_review")))
+    query = select(CleanupProposal).where(CleanupProposal.status.in_(OPEN_STATUSES)).options(selectinload(CleanupProposal.emails))
     if account_id is not None:
-        query = query.where(CleanupProposalModel.account_id == account_id)
-    proposals = db.scalars(
-        query
-        .options(selectinload(CleanupProposalModel.emails).selectinload(Email.classifications))
-        .order_by(CleanupProposalModel.created_at.desc())
-    ).all()
-    return CleanupProposalList(items=[_proposal_item(item) for item in proposals])
+        query = query.where(CleanupProposal.account_id == account_id)
+    proposals = list(db.scalars(query))
+    accounts = {account.id: account for account in db.scalars(select(GmailAccount))}
+    can_modify = {account.id: account.allow_modifications and token_has_modify_scope(account) for account in accounts.values()}
+    inbox = dict(db.execute(select(Email.account_id, func.count(Email.id)).where(Email.is_in_inbox.is_(True)).group_by(Email.account_id)).all())
+    items = []
+    for proposal in proposals:
+        emails = _newest_first(proposal.emails)
+        if not emails:
+            continue
+        recent = list(db.scalars(
+            emails_for_key(db, proposal.account_id, proposal.sender_key).order_by(Email.received_at.desc()).limit(RECENT_WINDOW)
+        )) if proposal.sender_key else []
+        with_header = [email for email in emails if email.list_unsubscribe]
+        account = accounts.get(proposal.account_id)
+        items.append(CleanupProposalItem(
+            id=proposal.id,
+            group_name=proposal.group_name,
+            kind=proposal.kind,
+            status=proposal.status,
+            account_id=proposal.account_id,
+            account_email=account.email if account else None,
+            can_modify=can_modify.get(proposal.account_id, False),
+            email_count=len(emails),
+            unread_count=sum(not email.is_read for email in emails),
+            inbox_share=round(len(emails) * 100 / inbox[proposal.account_id], 1) if inbox.get(proposal.account_id) else 0,
+            recent_opened=sum(email.is_read for email in recent),
+            recent_total=len(recent),
+            addresses=sorted({email.sender_email for email in emails if email.sender_email})[:5],
+            can_unsubscribe=bool(with_header),
+            one_click_unsubscribe=bool(with_header and with_header[0].list_unsubscribe_one_click),
+            entity_id=proposal.entity_id,
+            samples=[_sample(email) for email in emails[:5]],
+        ))
+    items.sort(key=lambda item: (-item.email_count, item.group_name.casefold()))
+    return CleanupProposalList(items=items)
 
 
-@router.post("/scan", response_model=CleanupScanResponse, summary="Find older read Promotions messages for review")
-def scan_proposals(db: Session = Depends(get_db)) -> CleanupScanResponse:
-    created = scan_archive_promotions(db)
-    message = f"Created {created} new recommendation group{'' if created == 1 else 's'}. No Gmail messages were changed."
-    if not created:
-        message = "No new groups matched the safe archive rules. No Gmail messages were changed."
-    return CleanupScanResponse(created=created, message=message)
+@router.get("/proposals/{proposal_id}/emails", response_model=list[CleanupEmailSample], summary="Every email in a suggestion, for review")
+def proposal_emails(proposal_id: int, db: Session = Depends(get_db)) -> list[CleanupEmailSample]:
+    proposal = _open_proposal(db, proposal_id)
+    return [_sample(email) for email in _newest_first(proposal.emails)]
 
 
-@router.post("/proposals/{proposal_id}/dismiss", response_model=CleanupActionResponse, summary="Dismiss a cleanup recommendation")
-def dismiss_proposal(proposal_id: int, db: Session = Depends(get_db)) -> CleanupActionResponse:
-    proposal = db.get(CleanupProposalModel, proposal_id)
-    if proposal is None:
-        raise HTTPException(status_code=404, detail="Cleanup recommendation not found")
-    if proposal.status not in {"proposed", "awaiting_review"}:
-        raise HTTPException(status_code=409, detail="This cleanup recommendation has already been reviewed")
-    proposal.status = "dismissed"
-    db.add(ActionHistory(
-        proposal_id=proposal.id,
-        action="dismiss",
-        result="dismissed",
-        approved_by_user=True,
-        details={"group_name": proposal.group_name},
-    ))
-    db.commit()
-    return CleanupActionResponse(proposal_id=proposal.id, status=proposal.status, succeeded=0, failed=0, message="Recommendation dismissed.")
-
-
-@router.post("/proposals/{proposal_id}/archive", response_model=CleanupActionResponse, summary="Archive a reviewed group of Gmail messages")
-def archive_proposal(proposal_id: int, db: Session = Depends(get_db)) -> CleanupActionResponse:
-    settings = get_settings()
-    if not settings.enable_gmail_modifications:
-        raise HTTPException(status_code=409, detail="Gmail modifications are disabled. Enable them in the backend settings and reconnect Gmail before archiving.")
-    proposal = db.scalar(
-        select(CleanupProposalModel)
-        .where(CleanupProposalModel.id == proposal_id)
-        .options(selectinload(CleanupProposalModel.emails).selectinload(Email.classifications))
+@router.post("/scan", response_model=CleanupScanResponse, summary="Find old newsletters and promotions to clean up")
+def scan_proposals(account_id: int | None = None, db: Session = Depends(get_db)) -> CleanupScanResponse:
+    counts = scan_archive_promotions(db, [account_id] if account_id is not None else None)
+    found = counts["created"] + counts["updated"]
+    message = (
+        f"Found {found} group{'' if found == 1 else 's'} to review ({counts['created']} new). Nothing changed in Gmail."
+        if found else "Nothing to clean up right now. Nothing changed in Gmail."
     )
-    if proposal is None:
-        raise HTTPException(status_code=404, detail="Cleanup recommendation not found")
-    if proposal.status not in {"proposed", "awaiting_review"}:
-        raise HTTPException(status_code=409, detail="This cleanup recommendation has already been reviewed")
-    if proposal.recommended_action != "archive":
-        raise HTTPException(status_code=409, detail="This recommendation does not support archive actions")
+    return CleanupScanResponse(created=counts["created"], updated=counts["updated"], message=message)
+
+
+@router.post("/proposals/{proposal_id}/apply", response_model=CleanupActionResponse, summary="Archive, mark read, or trash a group (or chosen emails)")
+def apply_proposal(proposal_id: int, request: CleanupApplyRequest, db: Session = Depends(get_db)) -> CleanupActionResponse:
+    proposal = _open_proposal(db, proposal_id)
+    account = _account(db, proposal.account_id)
+    if not account.allow_modifications:
+        raise HTTPException(status_code=409, detail=f"Cleanup actions are off for {account.email}. Turn on \"Allow cleanup actions\" in Settings.")
+    chosen = proposal.emails
+    if request.email_ids is not None:
+        wanted = set(request.email_ids)
+        chosen = [email for email in proposal.emails if email.id in wanted]
+        if not chosen:
+            raise HTTPException(status_code=422, detail="Choose at least one email of this group.")
     try:
-        if proposal.account_id is None:
-            raise GmailAuthenticationError("This group has no Gmail account. Run a new cleanup scan.")
-        credentials = load_credentials(proposal.account_id)
-        if not credentials.has_scopes([GMAIL_MODIFY_SCOPE]):
-            raise GmailAuthenticationError("Reconnect this account to grant archive access before approving this action.")
-        gmail = build_client(credentials)
+        result = apply_action(db, account.id, chosen, request.action, proposal_id=proposal.id)
     except GmailAuthenticationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    cutoff = datetime.now(UTC) - timedelta(days=MIN_AGE_DAYS)
-    pending = []
-    outcomes: dict[int, tuple[str, dict]] = {}
-    for email in proposal.emails:
-        latest = max(email.classifications, key=lambda item: item.id, default=None)
-        received_at = email.received_at
-        if received_at and received_at.tzinfo is None:
-            received_at = received_at.replace(tzinfo=UTC)
-        still_eligible = (
-            email.is_in_inbox
-            and email.is_read
-            and "CATEGORY_PROMOTIONS" in {str(label).upper() for label in (email.gmail_labels or [])}
-            and received_at is not None
-            and received_at < cutoff
-            and not is_protected_email(latest)
-        )
-        if still_eligible:
-            pending.append(email)
-        else:
-            outcomes[email.id] = ("skipped", {"gmail_id": email.gmail_id, "reason": "No longer matches the safe archive rules"})
-    first_error = None
-    for offset in range(0, len(pending), 1000):
-        batch = pending[offset:offset + 1000]
-        try:
-            gmail.users().messages().batchModify(
-                userId="me",
-                body={"ids": [email.gmail_id for email in batch], "removeLabelIds": ["INBOX"]},
-            ).execute()
-            for email in batch:
-                email.is_in_inbox = False
-                email.gmail_labels = [label for label in (email.gmail_labels or []) if label != "INBOX"]
-                outcomes[email.id] = ("completed", {"gmail_id": email.gmail_id, "action": "remove INBOX label"})
-        except Exception as exc:
-            first_error = str(exc)[:500]
-            for email in pending[offset:]:
-                outcomes[email.id] = ("failed", {"gmail_id": email.gmail_id, "error": first_error})
-            # Stop after an API failure; in particular, do not multiply Gmail
-            # quota errors with one request per message.
-            break
-
-    for email in proposal.emails:
-        result, detail = outcomes[email.id]
-        db.add(ActionHistory(
-            email_id=email.id,
-            proposal_id=proposal.id,
-            action="archive",
-            result=result,
-            approved_by_user=True,
-            details=detail,
-        ))
-
-    succeeded = sum(result == "completed" for result, _ in outcomes.values())
-    failed = sum(result == "failed" for result, _ in outcomes.values())
-    skipped = sum(result == "skipped" for result, _ in outcomes.values())
-
-    proposal.status = "completed" if failed == 0 and skipped == 0 else "awaiting_review"
+    except HttpError as exc:
+        raise HTTPException(status_code=502, detail="Gmail rejected the change. Nothing was recorded as done.") from exc
+    acted = {email.id for email in chosen}
+    remaining = [email for email in proposal.emails if email.id not in acted]
+    proposal.emails = remaining
+    proposal.status = "completed" if not remaining and not result.failed else "proposed"
     db.commit()
-    message = f"Archived {succeeded} message{'' if succeeded == 1 else 's'}."
-    if failed:
-        message += f" {failed} failed and remain available for review."
-        if first_error:
-            message += f" Gmail reported: {first_error}"
-    if skipped:
-        message += f" {skipped} no longer matched the safe rules and were not changed."
-    return CleanupActionResponse(proposal_id=proposal.id, status=proposal.status, succeeded=succeeded, failed=failed, message=message)
+    return CleanupActionResponse(
+        proposal_id=proposal.id, status=proposal.status, batch_id=result.batch_id,
+        succeeded=result.succeeded, skipped=result.skipped, failed=result.failed, message=result.message(request.action),
+    )
 
 
-@router.get("/history", response_model=CleanupHistoryResponse, summary="View cleanup decision and action history")
+@router.post("/proposals/{proposal_id}/unsubscribe", response_model=CleanupUnsubscribeResponse, summary="Unsubscribe from this sender's newsletter")
+def unsubscribe_proposal(proposal_id: int, db: Session = Depends(get_db)) -> CleanupUnsubscribeResponse:
+    proposal = _open_proposal(db, proposal_id)
+    newest = next((email for email in _newest_first(proposal.emails) if email.list_unsubscribe), None)
+    if newest is None:
+        raise HTTPException(status_code=409, detail="This sender does not offer a way to unsubscribe.")
+    try:
+        result = unsubscribe(newest)
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"The sender's unsubscribe service did not respond: {str(exc)[:160]}") from exc
+    db.add(ActionHistory(
+        email_id=newest.id, proposal_id=proposal.id, action="unsubscribe",
+        result="completed" if result.method == "one_click" else "opened", approved_by_user=True, batch_id=str(uuid4()),
+        details={"method": result.method, "account_id": proposal.account_id, "subject": (newest.subject or "")[:200]},
+    ))
+    db.commit()
+    messages = {
+        "one_click": f"Unsubscribed from {proposal.group_name}. New emails may take a few days to stop.",
+        "link": f"{proposal.group_name}'s unsubscribe page opens in a new tab. Finish there.",
+        "mailto": f"Your mail app opens an unsubscribe email to {proposal.group_name}. Send it to finish.",
+    }
+    return CleanupUnsubscribeResponse(method=result.method, url=result.url, message=messages[result.method])
+
+
+@router.post("/proposals/{proposal_id}/snooze", summary="Hide a suggestion for 90 days")
+def snooze_proposal(proposal_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+    proposal = _open_proposal(db, proposal_id)
+    proposal.status = "snoozed"
+    proposal.snoozed_until = datetime.now(UTC) + timedelta(days=SNOOZE_DAYS)
+    db.commit()
+    return {"status": "snoozed", "message": f"Hidden for {SNOOZE_DAYS} days."}
+
+
+@router.post("/proposals/{proposal_id}/never", summary="Never suggest this sender again")
+def never_suggest(proposal_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+    proposal = _open_proposal(db, proposal_id)
+    if proposal.sender_key and db.scalar(select(CleanupExclusion.id).where(
+        CleanupExclusion.account_id == proposal.account_id, CleanupExclusion.sender_key == proposal.sender_key,
+    )) is None:
+        db.add(CleanupExclusion(account_id=proposal.account_id, sender_key=proposal.sender_key, label=proposal.group_name))
+    proposal.status = "dismissed"
+    db.commit()
+    return {"status": "dismissed", "message": f"{proposal.group_name} will not be suggested again."}
+
+
+@router.get("/dismissed", response_model=CleanupDismissedResponse, summary="Senders hidden from suggestions")
+def dismissed(db: Session = Depends(get_db)) -> CleanupDismissedResponse:
+    emails = dict(db.execute(select(GmailAccount.id, GmailAccount.email)).all())
+    items = [
+        CleanupDismissedItem(id=item.id, kind="never", label=item.label, account_email=emails.get(item.account_id), created_at=item.created_at)
+        for item in db.scalars(select(CleanupExclusion).order_by(CleanupExclusion.created_at.desc()))
+    ]
+    items += [
+        CleanupDismissedItem(id=item.id, kind="snoozed", label=item.group_name, account_email=emails.get(item.account_id), until=item.snoozed_until, created_at=item.created_at)
+        for item in db.scalars(select(CleanupProposal).where(CleanupProposal.status == "snoozed").order_by(CleanupProposal.snoozed_until))
+    ]
+    return CleanupDismissedResponse(items=items)
+
+
+@router.post("/dismissed/{kind}/{item_id}/restore", summary="Suggest a hidden sender again")
+def restore(kind: str, item_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+    if kind == "never":
+        exclusion = db.get(CleanupExclusion, item_id)
+        if exclusion is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        db.delete(exclusion)
+    elif kind == "snoozed":
+        proposal = db.get(CleanupProposal, item_id)
+        if proposal is None or proposal.status != "snoozed":
+            raise HTTPException(status_code=404, detail="Not found")
+        proposal.status, proposal.snoozed_until = "proposed", None
+    else:
+        raise HTTPException(status_code=404, detail="Not found")
+    db.commit()
+    return {"status": "restored", "message": "It can be suggested again; run a scan to see it."}
+
+
+@router.post("/proposals/{proposal_id}/rule", response_model=CleanupRuleItem, summary="Always apply an action to this sender's old emails")
+def create_rule(proposal_id: int, request: CleanupRuleRequest, db: Session = Depends(get_db)) -> CleanupRuleItem:
+    proposal = _open_proposal(db, proposal_id)
+    if not proposal.sender_key:
+        raise HTTPException(status_code=409, detail="Run a new scan before creating a rule for this group.")
+    rule = db.scalar(select(CleanupRule).where(CleanupRule.account_id == proposal.account_id, CleanupRule.sender_key == proposal.sender_key))
+    if rule is None:
+        rule = CleanupRule(account_id=proposal.account_id, sender_key=proposal.sender_key, label=proposal.group_name, action=request.action, applied_count=0)
+        db.add(rule)
+    rule.action, rule.min_age_days, rule.enabled = request.action, request.min_age_days, True
+    db.commit()
+    return _rule_item(db, rule)
+
+
+def _rule_item(db: Session, rule: CleanupRule) -> CleanupRuleItem:
+    account = db.get(GmailAccount, rule.account_id) if rule.account_id else None
+    return CleanupRuleItem(
+        id=rule.id, label=rule.label, account_id=rule.account_id, account_email=account.email if account else None,
+        action=rule.action, min_age_days=rule.min_age_days, enabled=rule.enabled, applied_count=rule.applied_count,
+        last_run_at=rule.last_run_at, created_at=rule.created_at,
+    )
+
+
+@router.get("/rules", response_model=list[CleanupRuleItem], summary="List automatic cleanup rules")
+def list_rules(db: Session = Depends(get_db)) -> list[CleanupRuleItem]:
+    return [_rule_item(db, rule) for rule in db.scalars(select(CleanupRule).order_by(CleanupRule.created_at.desc()))]
+
+
+@router.patch("/rules/{rule_id}", response_model=CleanupRuleItem, summary="Turn a rule on or off, or change it")
+def update_rule(rule_id: int, request: CleanupRuleUpdate, db: Session = Depends(get_db)) -> CleanupRuleItem:
+    rule = db.get(CleanupRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    for field in ("enabled", "action", "min_age_days"):
+        value = getattr(request, field)
+        if value is not None:
+            setattr(rule, field, value)
+    db.commit()
+    return _rule_item(db, rule)
+
+
+@router.delete("/rules/{rule_id}", summary="Delete a rule (its past actions stay in the history)")
+def delete_rule(rule_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+    rule = db.get(CleanupRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    db.delete(rule)
+    db.commit()
+    return {"status": "deleted"}
+
+
+@router.get("/history", response_model=CleanupHistoryResponse, summary="Recent cleanup actions, one entry per action")
 def cleanup_history(db: Session = Depends(get_db)) -> CleanupHistoryResponse:
-    rows = db.scalars(select(ActionHistory).where(ActionHistory.proposal_id.is_not(None)).order_by(ActionHistory.created_at.desc()).limit(100)).all()
-    return CleanupHistoryResponse(items=[CleanupHistoryItem(
-        id=row.id,
-        proposal_id=row.proposal_id,
-        email_id=row.email_id,
-        action=row.action,
-        result=row.result,
-        approved_by_user=row.approved_by_user,
-        created_at=row.created_at,
-        details=row.details or {},
-    ) for row in rows])
+    rows = list(db.scalars(
+        select(ActionHistory).where(ActionHistory.batch_id.is_not(None)).order_by(ActionHistory.created_at.desc(), ActionHistory.id.desc()).limit(2000)
+    ))
+    groups: dict[str, list[ActionHistory]] = defaultdict(list)
+    for row in rows:
+        groups[row.batch_id].append(row)
+    names = dict(db.execute(select(CleanupProposal.id, CleanupProposal.group_name)).all())
+    rule_names = dict(db.execute(select(CleanupRule.id, CleanupRule.label)).all())
+    accounts = dict(db.execute(select(GmailAccount.id, GmailAccount.email)).all())
+    now = datetime.now(UTC)
+    items = []
+    for batch_id, batch in groups.items():
+        first = batch[0]
+        created = first.created_at if first.created_at.tzinfo else first.created_at.replace(tzinfo=UTC)
+        succeeded = sum(row.result == "completed" for row in batch)
+        undone = next((row.undone_at for row in batch if row.undone_at), None)
+        rule_id = first.details.get("rule_id")
+        items.append(CleanupBatch(
+            batch_id=batch_id,
+            action=first.action,
+            group_name=names.get(first.proposal_id) or rule_names.get(rule_id),
+            account_email=accounts.get(first.details.get("account_id")),
+            by_rule=bool(rule_id),
+            succeeded=succeeded,
+            failed=sum(row.result == "failed" for row in batch),
+            created_at=created,
+            undone_at=undone,
+            can_undo=first.action in ACTIONS and succeeded > 0 and undone is None and now - created <= timedelta(days=UNDO_DAYS),
+            subjects=[row.details.get("subject", "") for row in batch[:3] if row.details.get("subject")],
+        ))
+    items.sort(key=lambda item: item.created_at, reverse=True)
+    return CleanupHistoryResponse(items=items[:100])
+
+
+@router.post("/history/{batch_id}/undo", summary="Undo a cleanup action (within 30 days)")
+def undo(batch_id: str, db: Session = Depends(get_db)) -> dict[str, str | int]:
+    try:
+        count = undo_batch(db, batch_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except GmailAuthenticationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HttpError as exc:
+        raise HTTPException(status_code=502, detail="Gmail rejected the undo. Try again later.") from exc
+    db.commit()
+    return {"status": "undone", "restored": count}

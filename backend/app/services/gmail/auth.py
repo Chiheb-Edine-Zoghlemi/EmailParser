@@ -19,11 +19,9 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 
 
-def _scopes() -> list[str]:
-    scopes = [GMAIL_READONLY_SCOPE]
-    if get_settings().enable_gmail_modifications:
-        scopes.append(GMAIL_MODIFY_SCOPE)
-    return scopes
+def scopes_for(allow_modifications: bool) -> list[str]:
+    """Read access always; modify access only for accounts that allow cleanup actions."""
+    return [GMAIL_READONLY_SCOPE, GMAIL_MODIFY_SCOPE] if allow_modifications else [GMAIL_READONLY_SCOPE]
 
 
 class GmailAuthenticationError(RuntimeError):
@@ -57,7 +55,7 @@ def has_saved_token() -> bool:
         return any(token_path_for(account).is_file() for account in db.scalars(select(GmailAccount)))
 
 
-def authenticate_interactively():
+def authenticate_interactively(scopes: list[str] | None = None, login_hint: str | None = None):
     """Run Google's browser sign-in and return the credentials (not saved yet)."""
     from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 
@@ -68,8 +66,9 @@ def authenticate_interactively():
             "Create a Desktop app OAuth client in Google Cloud and place its JSON file there."
         )
 
-    scopes = _scopes()
+    scopes = scopes or scopes_for(False)
     flow = InstalledAppFlow.from_client_secrets_file(str(client_file), scopes)
+    extra = {"login_hint": login_hint} if login_hint else {}
     try:
         return flow.run_local_server(
             host="127.0.0.1",
@@ -80,11 +79,24 @@ def authenticate_interactively():
             prompt="consent" if GMAIL_MODIFY_SCOPE in scopes else "select_account",
             authorization_prompt_message="Opening your browser to connect Gmail…",
             success_message="MailPilot is connected. You can close this tab and return to the app.",
+            **extra,
         )
     except WSGITimeoutError as exc:
+        # When Google blocks the sign-in it never redirects back, so this is
+        # also what a blocked account looks like from here.
         raise GmailAuthenticationError(
-            "Google sign-in timed out after 2 minutes. Start Add account again and finish approval in the browser."
+            "Google sign-in did not finish within 2 minutes. If Google showed \"Access blocked\" or \"access_denied\", "
+            "add this Gmail address as a test user in Google Cloud (APIs & Services > OAuth consent screen > Test users), "
+            "or publish the app there, then try again."
         ) from exc
+    except Exception as exc:
+        # The user pressed Cancel, or Google refused the request.
+        if "access_denied" in str(exc) or "admin_policy" in str(exc):
+            raise GmailAuthenticationError(
+                "Google refused the sign-in. Add this Gmail address as a test user in Google Cloud (APIs & Services > "
+                "OAuth consent screen > Test users). Company Google Workspace accounts may also need their admin to allow the app."
+            ) from exc
+        raise
 
 
 def save_token(path: Path, credentials) -> None:
@@ -99,7 +111,7 @@ def build_client(credentials):
     return build("gmail", "v1", credentials=credentials, cache_discovery=False)
 
 
-def load_credentials(account_id: int):
+def load_credentials(account_id: int, *, require_modify: bool = False):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
@@ -122,10 +134,25 @@ def load_credentials(account_id: int):
         raise GmailAuthenticationError(f"The saved sign-in for {email} is invalid. Reconnect it in Settings.") from exc
     if not credentials.valid:
         raise GmailAuthenticationError(f"The sign-in for {email} has expired. Reconnect it in Settings.")
-    if GMAIL_MODIFY_SCOPE in _scopes() and not credentials.has_scopes([GMAIL_MODIFY_SCOPE]):
-        raise GmailAuthenticationError(f"Archive access is enabled. Reconnect {email} to grant it.")
+    if require_modify and not credentials.has_scopes([GMAIL_MODIFY_SCOPE]):
+        raise GmailAuthenticationError(f"Cleanup actions are not allowed for {email}. Turn on \"Allow cleanup actions\" in Settings.")
     return credentials
 
 
-def gmail_client(account_id: int):
-    return build_client(load_credentials(account_id))
+def token_has_modify_scope(account: GmailAccount) -> bool:
+    """Whether the saved token already grants cleanup actions (read from the file, no network)."""
+    import json
+
+    path = token_path_for(account)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    scopes = data.get("scopes") or []
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    return GMAIL_MODIFY_SCOPE in scopes
+
+
+def gmail_client(account_id: int, *, require_modify: bool = False):
+    return build_client(load_credentials(account_id, require_modify=require_modify))

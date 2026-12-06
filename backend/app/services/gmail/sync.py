@@ -144,6 +144,9 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
     email.has_attachments = any(not attachment.is_inline for attachment in parsed.attachments)
     email.gmail_labels = parsed.gmail_labels
     email.content_hash = parsed.content_hash
+    email.list_unsubscribe = parsed.list_unsubscribe
+    email.list_unsubscribe_one_click = parsed.list_unsubscribe_one_click
+    email.list_id = parsed.list_id
     if generation:
         email.sync_generation = generation
 

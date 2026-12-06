@@ -81,9 +81,20 @@ AI/knowledge workflow are implemented:
 - Email detail renders stored HTML in a sandbox. Inline images always show;
   remote images (which can act as read receipts) load only after **Show
   images**. Sender favicons are best effort with an initials fallback.
-- Cleanup Center can scan local Gmail labels for older read Promotions groups,
-  dismiss recommendations, and archive a reviewed group with explicit confirmation
-  when the Gmail modification scope is enabled.
+- Cleanup suggests old newsletters (emails with List-Unsubscribe or List-Id
+  headers) and Gmail Promotions, read or ignored, grouped by the sender entity,
+  with their impact (email count, share of the inbox, how many you opened).
+  Emails are protected when starred or marked important in Gmail, with real
+  attachments, needing an action or reply, important, in a category marked
+  Protected in the Knowledge Center, or not analyzed; this is checked again
+  right before any action. Groups can be reviewed email by email and archived,
+  marked read, or moved to trash (also several groups at once). Every action
+  can be undone for 30 days from History. Unsubscribe uses the sender's
+  one-click link when offered (only public internet hosts are contacted) or
+  opens their unsubscribe page or mail link. Suggestions can be snoozed for 90
+  days or hidden for good, and restored later. "Always archive after 30 days"
+  rules run after every import. Cleanup actions are allowed per account in
+  Settings, which asks Google for the modify permission for that account.
 
 ## Requirements
 
@@ -277,7 +288,11 @@ subscriptions, important dates, deliveries, travel, sensitive content, and
 header-based signals) and the features they would enable are collected in
 [docs/FUTURE_FEATURES.md](docs/FUTURE_FEATURES.md).
 
-Gmail access remains read-only by default. Set `ENABLE_GMAIL_MODIFICATIONS=true`
-and reconnect to grant `gmail.modify`; the implemented archive action still
-requires an explicit per-group confirmation. Trash and permanent deletion are not
-implemented. Full resync rebuilds only the local archive from Gmail.
+Gmail access is read-only by default. Turning on "Allow cleanup actions" for an
+account in Settings asks Google for `gmail.modify` for that account only.
+Cleanup can archive, mark as read, and move to trash (Gmail keeps trash for 30
+days); every action can be undone for 30 days and nothing is deleted for good.
+`ENABLE_GMAIL_MODIFICATIONS` is no longer needed; when it was on, migration 0011
+kept cleanup allowed for existing accounts. Full refresh rebuilds only the local
+archive from Gmail. Newsletter headers are read during import, so run a full
+refresh once to fill them in for emails imported earlier.

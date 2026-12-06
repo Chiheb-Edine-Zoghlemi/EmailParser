@@ -84,6 +84,8 @@ class AccountResponse(BaseModel):
     status: str
     last_successful_sync_at: datetime | None = None
     resume_available: bool = False
+    allow_modifications: bool = False
+    can_modify: bool = False
     email_count: int = 0
     unread_count: int = 0
     created_at: datetime | None = None
@@ -122,6 +124,8 @@ class KnowledgeConceptResponse(BaseModel):
     user_defined: bool = False
     # Entities only: company, person, ...
     entity_type: str | None = None
+    # Categories only: never suggested for cleanup.
+    protected: bool | None = None
 
 
 class KnowledgeLabelItem(BaseModel):
@@ -160,6 +164,7 @@ class KnowledgeConceptUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=220)
     description: str | None = Field(default=None, max_length=1000)
     entity_type: str | None = Field(default=None, max_length=40)
+    protected: bool | None = None
 
 
 class FeedbackResponse(BaseModel):

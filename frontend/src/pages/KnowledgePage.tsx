@@ -2,7 +2,7 @@ import { useMemo, useState, type FormEvent, type KeyboardEvent, type ReactNode }
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
 import { Button, Dialog, Input, Textarea, Typography } from '@material-tailwind/react'
-import { ArrowUpRight, Check, ChevronDown, CircleAlert, FileType2, Layers3, Lightbulb, LoaderCircle, Pencil, Plus, Search, Sparkles, Tags, Trash2, Users, Wand, X } from 'lucide-react'
+import { ArrowUpRight, Check, ShieldCheck, ChevronDown, CircleAlert, FileType2, Layers3, Lightbulb, LoaderCircle, Pencil, Plus, Search, Sparkles, Tags, Trash2, Users, Wand, X } from 'lucide-react'
 import { JobProgress } from '../components/ui/JobProgress'
 import { MaterialSelect } from '../components/ui/MaterialSelect'
 import { api, type OrganizeMode } from '../services/api'
@@ -117,6 +117,10 @@ export function KnowledgePage() {
       setEditor(null)
       refresh()
     },
+  })
+  const protect = useMutation({
+    mutationFn: (concept: KnowledgeConcept) => api.updateKnowledgeConcept(activeId, concept.id, { protected: !concept.protected }),
+    onSuccess: (concept) => { setNotice(concept.protected ? `“${concept.name}” is protected: its emails are never suggested for cleanup.` : `“${concept.name}” is no longer protected from cleanup.`); refresh() },
   })
   const removeConcept = useMutation({
     mutationFn: (concept: KnowledgeConcept) => api.deleteKnowledgeConcept(activeId, concept.id),
@@ -317,6 +321,7 @@ export function KnowledgePage() {
                         : <span className="knowledge-usage-link knowledge-usage-empty">No emails</span>}
                     </div>
                     {concept.description && <p className="knowledge-concept-description">{concept.description}</p>}
+                    {activeId === 'categories' && <button type="button" className={`knowledge-protect ${concept.protected ? 'knowledge-protect-on' : ''}`} aria-pressed={!!concept.protected} onClick={() => protect.mutate(concept)} disabled={protect.isPending} title="Emails in a protected category are never suggested for cleanup"><ShieldCheck size={13} /> {concept.protected ? 'Protected from cleanup' : 'Protect from cleanup'}</button>}
                     {concept.labels.length > 0 && (
                       <div className="knowledge-label-chips" aria-label={`Labels grouped into ${concept.name}`}>
                         {shown.map((label) => (

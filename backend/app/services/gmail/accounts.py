@@ -12,6 +12,8 @@ from app.services.gmail.auth import (
     build_client,
     new_token_file,
     save_token,
+    scopes_for,
+    token_has_modify_scope,
     token_path_for,
 )
 
@@ -29,13 +31,26 @@ def resume_available(state: SyncState | None) -> bool:
     )
 
 
-def connect_account(_job_id: int) -> None:
-    """Sign in with Google and add the account, or refresh it if it already exists."""
-    credentials = authenticate_interactively()
+def connect_account(_job_id: int, *, expected_account_id: int | None = None, allow_modifications: bool = False) -> None:
+    """Sign in with Google and add the account, or refresh it if it already exists.
+
+    With ``expected_account_id`` this re-signs one existing account, for example
+    to grant (``allow_modifications``) the permission cleanup actions need.
+    """
+    hint = None
+    if expected_account_id is not None:
+        with SessionLocal() as db:
+            expected = db.get(GmailAccount, expected_account_id)
+            if expected is None:
+                raise RuntimeError("This account is no longer connected.")
+            hint = expected.email
+    credentials = authenticate_interactively(scopes_for(allow_modifications), login_hint=hint)
     profile = build_client(credentials).users().getProfile(userId="me").execute()
     email = str(profile.get("emailAddress") or "").strip().lower()
     if not email:
         raise RuntimeError("Google did not return the account's email address.")
+    if hint and email != hint.lower():
+        raise RuntimeError(f"You signed in as {email}, but this was for {hint}. Try again and choose {hint}.")
     with SessionLocal() as db:
         account = db.scalar(select(GmailAccount).where(func.lower(GmailAccount.email) == email))
         if account is None:
@@ -45,6 +60,8 @@ def connect_account(_job_id: int) -> None:
             db.flush()
             account.token_file = new_token_file(account.id, first=first)
         save_token(token_path_for(account), credentials)
+        if allow_modifications:
+            account.allow_modifications = True
         state = db.get(SyncState, account.id) or SyncState(id=account.id)
         state.account_email = email
         state.history_id = state.history_id or (str(profile.get("historyId") or "") or None)
@@ -74,6 +91,9 @@ def account_rows(db: Session) -> list[dict]:
             "status": state.status if state else "connected",
             "last_successful_sync_at": state.last_successful_sync_at if state else None,
             "resume_available": resume_available(state),
+            "allow_modifications": account.allow_modifications,
+            # Allowed, and the saved sign-in actually carries the permission.
+            "can_modify": account.allow_modifications and token_has_modify_scope(account),
             "email_count": total,
             "unread_count": unread_count,
             "created_at": account.created_at,

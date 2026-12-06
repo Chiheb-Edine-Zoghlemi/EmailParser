@@ -131,7 +131,7 @@ def test_full_refresh_of_one_account_keeps_other_accounts(session_factory, monke
 def test_connect_adds_a_second_account_with_its_own_token(session_factory, monkeypatch, tmp_path):
     monkeypatch.setattr(accounts_module, "SessionLocal", session_factory)
     saved = []
-    monkeypatch.setattr(accounts_module, "authenticate_interactively", lambda: "creds")
+    monkeypatch.setattr(accounts_module, "authenticate_interactively", lambda *_args, **_kwargs: "creds")
     monkeypatch.setattr(accounts_module, "build_client", lambda _creds: OnePageGmail())
     monkeypatch.setattr(accounts_module, "save_token", lambda path, _creds: saved.append(path.name))
     with session_factory() as db:

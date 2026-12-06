@@ -8,6 +8,7 @@ from app.schemas.ai import StartClassificationRequest
 from app.schemas.dashboard import JobStartResponse
 from app.services.ai.gemini import GeminiConfigurationError
 from app.services.intelligence.classification import classify_pending_emails
+from app.services.cleanup.recommendations import scan_archive_promotions
 from app.services.jobs import JobAlreadyRunning, job_runner
 from app.services.knowledge.organizer import organize_new_labels
 
@@ -39,6 +40,9 @@ def classify_pending(request: StartClassificationRequest = Body(default=StartCla
         classify_pending_emails(job_id)
         # Place newly extracted labels into the Knowledge Center's groups.
         organize_new_labels(job_id)
+        # Newly analyzed emails may now be cleanup suggestions.
+        with SessionLocal() as db:
+            scan_archive_promotions(db)
 
     try:
         job = job_runner.start("ai_classification", run_classification)

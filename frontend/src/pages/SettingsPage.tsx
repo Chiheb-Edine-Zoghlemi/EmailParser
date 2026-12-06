@@ -1,5 +1,5 @@
 import { Button, Input } from '@material-tailwind/react'
-import { useOutletContext } from 'react-router-dom'
+import { Link, useOutletContext } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Check, CircleHelp, Database, KeyRound, Mail, Pause, Play, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Wrench } from 'lucide-react'
@@ -42,6 +42,11 @@ export function SettingsPage() {
   const classifyMutation = useMutation({ mutationFn: (fullReprocess: boolean) => api.startClassification(fullReprocess), onSuccess: refresh })
   const pauseMutation = useMutation({ mutationFn: (jobId: number) => api.pauseJob(jobId), onSuccess: refresh })
   // Removing an account changes every page's data, so reload everything.
+  // Turning cleanup on opens Google to approve the extra permission for that account.
+  const accessMutation = useMutation({
+    mutationFn: ({ accountId, allow }: { accountId: number; allow: boolean }) => api.setCleanupAccess(accountId, allow),
+    onSuccess: () => { refresh(); void queryClient.invalidateQueries({ queryKey: ['accounts'] }) },
+  })
   const removeMutation = useMutation({ mutationFn: (accountId: number) => api.removeAccount(accountId), onSuccess: () => void queryClient.resetQueries() })
   const batchSizeMutation = useMutation({
     mutationFn: (size: number) => api.updateAiBatchSize(size),
@@ -87,6 +92,11 @@ export function SettingsPage() {
                 </div>
                 <div className="account-actions">
                   {!account.signed_in && <span className="status-pill">Signed out</span>}
+                  <label className={`cleanup-switch account-cleanup-switch ${account.allow_modifications && !account.can_modify ? 'account-cleanup-pending' : ''}`} title={account.can_modify ? 'Cleanup actions allowed. Turn off to stop them.' : account.allow_modifications ? 'Sign in again to grant the permission' : 'Allow archive, mark as read, and trash for this account'}>
+                    <input type="checkbox" checked={account.can_modify} disabled={demoMode || accessMutation.isPending || (jobRunning && !account.can_modify)} onChange={() => accessMutation.mutate({ accountId: account.id, allow: !account.can_modify })} />
+                    <span aria-hidden="true" />
+                    <small>{account.can_modify ? 'Cleanup on' : account.allow_modifications ? 'Re-approve' : 'Allow cleanup'}</small>
+                  </label>
                   {account.resume_available && <span className="status-pill account-paused">Unfinished</span>}
                   <Button className="button button-secondary" onClick={() => syncGmail.mutate({ accountId: account.id, continueSync: account.resume_available })} disabled={demoMode || jobRunning || syncGmail.isPending || !account.signed_in} title={busyReason('the current job')}>
                     {account.resume_available ? <><Play size={14} /> Continue</> : <><RefreshCw size={14} /> Import</>}
@@ -111,6 +121,7 @@ export function SettingsPage() {
             {connecting && <span className="settings-progress">Finish signing in in your browser. Choose the account to add; this expires after 2 minutes.</span>}
             {analyzing && <span className="settings-progress">Analysis is running. Pause it to import.</span>}
           </div>
+          {accessMutation.isError && <div className="inline-error" role="alert">{accessMutation.error.message}</div>}
           {(connectGmail.isError || syncGmail.isError || removeMutation.isError || (importJob?.status === 'failed' && !importing)) && <div className="inline-error" role="alert">{connectGmail.error?.message ?? syncGmail.error?.message ?? removeMutation.error?.message ?? importJob?.message}</div>}
           {!importing && importJob?.status === 'completed' && importJob.message && <div className="settings-done-note" role="status"><Check size={14} /> {importJob.message}</div>}
           {removeMutation.data && <div className="settings-done-note" role="status"><Check size={14} /> Account removed with {removeMutation.data.removed_emails.toLocaleString()} emails.</div>}
@@ -162,10 +173,10 @@ export function SettingsPage() {
         <section className="settings-section">
           <div className="settings-section-title"><span>03</span><div><h2>Safety & cleanup</h2><p>Gmail changes require explicit approval</p></div></div>
           <article className="settings-card compact-settings-card">
-            <div className="settings-card-heading"><div className="settings-card-icon settings-icon-amber"><ShieldCheck size={18} /></div><div><h3>Gmail modifications</h3><p>Archive, trash, labels, and read-state actions.</p></div></div>
-            <div className="settings-protection"><span className={`protection-switch ${settings.data?.gmail_modifications_enabled ? 'protection-switch-on' : ''}`}><span /></span><div><b>{settings.data?.gmail_modifications_enabled ? 'Enabled with confirmation' : 'Disabled'}</b><small>Each archive group still requires your approval.</small></div></div>
-            <div className="settings-inline-callout"><AlertTriangle size={15} /><span>To enable approved archiving, set <code>ENABLE_GMAIL_MODIFICATIONS=true</code> in the backend environment, restart, then reconnect Gmail to grant the archive scope. MailPilot never permanently deletes messages.</span></div>
-            <div className="settings-card-footnote"><Wrench size={14} /><span>Configured flag: {settings.data?.gmail_modifications_enabled ? 'enabled' : 'disabled'}</span></div>
+            <div className="settings-card-heading"><div className="settings-card-icon settings-icon-amber"><ShieldCheck size={18} /></div><div><h3>Cleanup actions</h3><p>Archive, mark as read, and move to trash from the Cleanup page.</p></div></div>
+            <div className="settings-protection"><span className={`protection-switch ${accounts.some((account) => account.can_modify) ? 'protection-switch-on' : ''}`}><span /></span><div><b>{accounts.filter((account) => account.can_modify).length} of {accounts.length} accounts allowed</b><small>Turn it on per account above. Google asks you to approve the extra permission.</small></div></div>
+            <div className="settings-inline-callout"><AlertTriangle size={15} /><span>Every action needs your approval (or a rule you created), is checked against the protection rules again right before it runs, and can be undone for 30 days. MailPilot never deletes messages for good.</span></div>
+            <div className="settings-card-footnote"><Wrench size={14} /><span><Link to="/cleanup">Open Cleanup</Link> to review suggestions and rules.</span></div>
           </article>
         </section>
 
