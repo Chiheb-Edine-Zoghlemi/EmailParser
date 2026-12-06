@@ -122,7 +122,8 @@ def test_initial_sync_imports_messages_and_saves_history_checkpoint(isolated_syn
 
 def test_incremental_sync_fetches_only_changed_messages(isolated_sync_db):
     with isolated_sync_db() as db:
-        db.add(SyncState(id=1, account_email="owner@example.test", history_id="history-1", status="connected"))
+        # Incremental import only applies after one completed import.
+        db.add(SyncState(id=1, account_email="owner@example.test", history_id="history-1", status="connected", last_successful_sync_at=datetime(2026, 1, 1, tzinfo=UTC)))
         db.add(Email(gmail_id="existing-message", sender_email="sender@example.test", subject="Old"))
         db.commit()
 
@@ -203,3 +204,39 @@ def test_resumed_import_counts_emails_already_saved(isolated_sync_db, monkeypatc
 
     assert {"total_delta": 200, "completed_delta": 1, "message": "Importing 200 emails (1 already saved)"} in progress
     assert any(item.get("message") == "Imported 2 of 200 emails" for item in progress)
+
+
+def test_search_index_triggers_allow_delete_and_update():
+    """Regression: the old triggers made every email delete fail with 'SQL logic error'."""
+    import sqlite3
+
+    from app.database.search_index import install
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE emails (id INTEGER PRIMARY KEY, subject TEXT, sender_email TEXT, body_text TEXT, snippet TEXT)")
+    install(connection.execute)
+    connection.execute("INSERT INTO emails VALUES (1, 'Invoice June', 'a@b', 'pay now', 'pay')")
+    connection.execute("INSERT INTO emails VALUES (2, 'Newsletter', 'c@d', 'hello', 'hi')")
+
+    connection.execute("UPDATE emails SET subject = 'Receipt June' WHERE id = 1")
+    assert connection.execute("SELECT rowid FROM emails_fts WHERE emails_fts MATCH 'receipt'").fetchall() == [(1,)]
+    assert connection.execute("SELECT rowid FROM emails_fts WHERE emails_fts MATCH 'invoice'").fetchall() == []
+    connection.execute("DELETE FROM emails WHERE id = 2")
+    assert connection.execute("SELECT count(*) FROM emails_fts").fetchone() == (1,)
+
+
+def test_new_account_with_a_history_id_still_gets_a_full_import(isolated_sync_db, monkeypatch):
+    """Regression: connecting saved a history id, so the first import only looked for changes and found none."""
+    monkeypatch.setattr(job_runner, "set_progress", lambda *_args, **_kwargs: None)
+    with isolated_sync_db() as db:
+        db.add(SyncState(id=1, account_email="me@example.test", history_id="h-at-connect", status="connected"))
+        db.commit()
+    pages = {None: {"messages": [{"id": "m1"}, {"id": "m2"}], "resultSizeEstimate": 2}}
+    service = sync_module.GmailSyncService(gmail=CountingGmail(pages))
+
+    service.run(job_id=31)
+
+    assert service.mode == "first import"
+    assert service.counts["new"] == 2
+    with isolated_sync_db() as db:
+        assert db.get(SyncState, 1).last_successful_sync_at is not None

@@ -937,3 +937,7 @@ button.knowledge-label-chip:hover { border-color: var(--line-strong); background
 .knowledge-protect { display: inline-flex; align-self: flex-start; align-items: center; gap: 6px; padding: 3px 10px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: 999px; background: transparent; font-size: var(--text-xs); cursor: pointer; }
 .knowledge-protect:hover { color: var(--ink); border-color: var(--subtle); }
 .knowledge-protect-on { color: var(--green); border: 1px solid color-mix(in srgb, var(--green) 35%, var(--line)); background: var(--green-soft); }
+
+/* Settings: each account's latest import outcome */
+.account-result { color: var(--muted); }
+.account-error { color: var(--rose) !important; line-height: 1.5; }

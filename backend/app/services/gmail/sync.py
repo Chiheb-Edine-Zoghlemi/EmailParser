@@ -107,12 +107,14 @@ def _utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
-def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None, account_id: int | None = None) -> None:
+def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None = None, account_id: int | None = None) -> str:
+    """Save one Gmail message. Returns "new", "updated", "removed", or "skipped"."""
     if "SPAM" in parsed.gmail_labels or "TRASH" in parsed.gmail_labels:
         existing = db.scalar(_email_query(parsed.gmail_id, account_id))
         if existing:
             db.delete(existing)
-        return
+            return "removed"
+        return "skipped"
 
     sender = None
     if parsed.sender_email:
@@ -190,12 +192,16 @@ def _upsert_message(db: Session, parsed: ParsedMessage, generation: str | None =
                 is_inline=attachment.is_inline,
             )
         )
+    return "new" if is_new else "updated"
 
 
 class GmailSyncService:
     def __init__(self, gmail=None, account_id: int = 1) -> None:
         self.gmail = gmail
         self.account_id = account_id
+        # What this run did, for the job message and the account's status.
+        self.counts = {"new": 0, "updated": 0, "removed": 0, "skipped": 0, "failed": 0}
+        self.mode = "incremental"
         self.batch_size = max(1, min(get_settings().email_batch_size, 500))
 
     def _client(self):
@@ -216,13 +222,19 @@ class GmailSyncService:
         with SessionLocal() as db:
             state = _sync_state(db, self.account_id)
             should_resume_full = bool(state.full_sync_generation)
-            has_history = bool(state.history_id)
+            resuming_incremental = bool(state.incremental_sync_start_history_id)
+            # "Changes since last time" only works after one complete import.
+            # A new account (even one with a saved history id) needs a full import.
+            imported_before = bool(state.history_id) and state.last_successful_sync_at is not None
             db.commit()
 
         try:
-            if force_full or should_resume_full or not has_history:
+            if force_full or should_resume_full or not (imported_before or resuming_incremental):
+                self.mode = "full refresh" if force_full else "resume" if should_resume_full else "first import"
+                logger.info("Account %s: starting %s", self.account_id, self.mode)
                 self._full_sync(job_id, gmail, reset=force_full, on_batch_complete=on_batch_complete)
                 return
+            logger.info("Account %s: importing changes since the last import", self.account_id)
 
             try:
                 self._incremental_sync(job_id, gmail, on_batch_complete=on_batch_complete)
@@ -326,11 +338,12 @@ class GmailSyncService:
                 with SessionLocal() as db:
                     state = _sync_state(db, self.account_id)
                     for detail in details:
-                        _upsert_message(db, parse_gmail_message(detail), generation, self.account_id)
+                        self.counts[_upsert_message(db, parse_gmail_message(detail), generation, self.account_id)] += 1
                     for gmail_id in deleted_ids:
                         existing = db.scalar(_email_query(gmail_id, self.account_id))
                         if existing:
                             db.delete(existing)
+                            self.counts["removed"] += 1
                     # Keep the current page token if one or more message fetches
                     # failed, so Continue Sync retries this exact batch.
                     state.full_sync_page_token = page_token if failed_page else next_token
@@ -339,6 +352,8 @@ class GmailSyncService:
 
                 processed = len(details) + len(deleted_ids)
                 already += processed
+                self.counts["failed"] += failed_page
+                logger.info("Account %s: saved a page of %s emails (%s failed)", self.account_id, processed, failed_page)
                 job_runner.set_progress(
                     job_id,
                     failed_delta=failed_page,
@@ -359,12 +374,13 @@ class GmailSyncService:
             with SessionLocal() as db:
                 state = _sync_state(db, self.account_id)
                 # Only this account's emails: other mailboxes are untouched.
-                db.execute(
+                stale = db.execute(
                     delete(Email).where(
                         Email.account_id == self.account_id,
                         or_(Email.sync_generation.is_(None), Email.sync_generation != generation),
                     )
                 )
+                self.counts["removed"] += stale.rowcount or 0
                 state.history_id = state.full_sync_base_history_id
                 state.status = "connected"
                 state.last_successful_sync_at = datetime.now(UTC)
@@ -447,11 +463,13 @@ class GmailSyncService:
             next_token = response.get("nextPageToken")
             with SessionLocal() as db:
                 for detail in details:
-                    _upsert_message(db, parse_gmail_message(detail), account_id=self.account_id)
+                    self.counts[_upsert_message(db, parse_gmail_message(detail), account_id=self.account_id)] += 1
                 for gmail_id in deleted_ids | missing_ids:
                     existing = db.scalar(_email_query(gmail_id, self.account_id))
                     if existing:
                         db.delete(existing)
+                        self.counts["removed"] += 1
+                self.counts["failed"] += failed
                 state = _sync_state(db, self.account_id)
                 state.incremental_sync_latest_history_id = latest_history_id
                 if failed:

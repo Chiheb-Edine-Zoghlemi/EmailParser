@@ -84,6 +84,10 @@ class AccountResponse(BaseModel):
     status: str
     last_successful_sync_at: datetime | None = None
     resume_available: bool = False
+    # Outcome of the latest import attempt.
+    last_attempt_at: datetime | None = None
+    last_result: str | None = None
+    last_error: str | None = None
     allow_modifications: bool = False
     can_modify: bool = False
     email_count: int = 0

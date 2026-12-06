@@ -88,10 +88,14 @@ export function SettingsPage() {
                 <span className="account-avatar" aria-hidden="true">{account.email.charAt(0).toUpperCase()}</span>
                 <div className="account-copy">
                   <b>{account.email}</b>
-                  <small>{account.email_count.toLocaleString()} emails · {account.unread_count.toLocaleString()} unread · last import {dateTime(account.last_successful_sync_at)}</small>
+                  <small>{account.email_count.toLocaleString()} emails · {account.unread_count.toLocaleString()} unread · last complete import {dateTime(account.last_successful_sync_at)}</small>
+                  {account.last_error
+                    ? <small className="account-error" role="alert">Last import failed{account.last_attempt_at ? ` (${dateTime(account.last_attempt_at)})` : ''}: {account.last_error}</small>
+                    : account.last_result && <small className="account-result">Last import: {account.last_result}{account.last_attempt_at ? ` · ${dateTime(account.last_attempt_at)}` : ''}</small>}
                 </div>
                 <div className="account-actions">
                   {!account.signed_in && <span className="status-pill">Signed out</span>}
+                  {(!account.signed_in || /sign-in|reconnect/i.test(account.last_error ?? '')) && <Button className="button button-secondary" onClick={() => connectGmail.mutate()} disabled={demoMode || jobRunning || connectGmail.isPending} title={`Sign in again and choose ${account.email} in Google's account chooser`}>Reconnect</Button>}
                   <label className={`cleanup-switch account-cleanup-switch ${account.allow_modifications && !account.can_modify ? 'account-cleanup-pending' : ''}`} title={account.can_modify ? 'Cleanup actions allowed. Turn off to stop them.' : account.allow_modifications ? 'Sign in again to grant the permission' : 'Allow archive, mark as read, and trash for this account'}>
                     <input type="checkbox" checked={account.can_modify} disabled={demoMode || accessMutation.isPending || (jobRunning && !account.can_modify)} onChange={() => accessMutation.mutate({ accountId: account.id, allow: !account.can_modify })} />
                     <span aria-hidden="true" />

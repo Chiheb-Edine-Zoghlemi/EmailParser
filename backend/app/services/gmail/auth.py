@@ -131,7 +131,10 @@ def load_credentials(account_id: int, *, require_modify: bool = False):
             credentials.refresh(Request())
             path.write_text(credentials.to_json(), encoding="utf-8")
     except Exception as exc:
-        raise GmailAuthenticationError(f"The saved sign-in for {email} is invalid. Reconnect it in Settings.") from exc
+        raise GmailAuthenticationError(
+            f"The sign-in for {email} expired or was revoked. Reconnect it in Settings (Add another account, then choose "
+            f"{email}). Google ends test-user sign-ins after 7 days unless the app is published in Google Cloud."
+        ) from exc
     if not credentials.valid:
         raise GmailAuthenticationError(f"The sign-in for {email} has expired. Reconnect it in Settings.")
     if require_modify and not credentials.has_scopes([GMAIL_MODIFY_SCOPE]):

@@ -145,6 +145,10 @@ export interface AccountSummary {
   status: string
   last_successful_sync_at: string | null
   resume_available: boolean
+  /** Outcome of the latest import attempt. */
+  last_attempt_at: string | null
+  last_result: string | null
+  last_error: string | null
   /** The user allowed cleanup actions for this account. */
   allow_modifications: boolean
   /** Allowed, and the saved sign-in carries the permission. */

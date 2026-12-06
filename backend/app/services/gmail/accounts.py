@@ -64,7 +64,6 @@ def connect_account(_job_id: int, *, expected_account_id: int | None = None, all
             account.allow_modifications = True
         state = db.get(SyncState, account.id) or SyncState(id=account.id)
         state.account_email = email
-        state.history_id = state.history_id or (str(profile.get("historyId") or "") or None)
         if state.status in {None, "", "disconnected"}:
             state.status = "connected"
         db.add(state)
@@ -90,6 +89,9 @@ def account_rows(db: Session) -> list[dict]:
             "signed_in": token_path_for(account).is_file(),
             "status": state.status if state else "connected",
             "last_successful_sync_at": state.last_successful_sync_at if state else None,
+            "last_attempt_at": state.last_attempt_at if state else None,
+            "last_result": state.last_result if state else None,
+            "last_error": state.last_error if state else None,
             "resume_available": resume_available(state),
             "allow_modifications": account.allow_modifications,
             # Allowed, and the saved sign-in actually carries the permission.

@@ -446,6 +446,10 @@ class SyncState(Base):
     incremental_sync_latest_history_id: Mapped[str | None] = mapped_column(String(100))
     last_successful_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), default="disconnected", nullable=False)
+    # Outcome of the latest import attempt, shown per account in Settings.
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_result: Mapped[str | None] = mapped_column(Text)
+    last_error: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 

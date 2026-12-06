@@ -1,6 +1,8 @@
 import logging
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, status
+from googleapiclient.errors import HttpError
 from sqlalchemy import select
 
 from app.database.session import SessionLocal
@@ -9,8 +11,8 @@ from app.schemas.dashboard import GmailStatusResponse, JobStartResponse, StartSy
 from app.services.cleanup.actions import run_rules
 from app.services.cleanup.recommendations import scan_archive_promotions
 from app.services.gmail.accounts import connect_account
-from app.services.gmail.auth import credentials_file, has_saved_token, token_path_for
-from app.services.gmail.sync import GmailSyncService
+from app.services.gmail.auth import GmailAuthenticationError, credentials_file, has_saved_token, token_path_for
+from app.services.gmail.sync import GmailRateLimitError, GmailSyncService
 from app.services.intelligence.classification import pending_analysis_count
 from app.services.jobs import JobAlreadyRunning, JobPaused, job_runner
 
@@ -18,30 +20,98 @@ router = APIRouter(prefix="/gmail", tags=["gmail"])
 logger = logging.getLogger(__name__)
 
 
+def describe_import_error(exc: Exception) -> str:
+    """Turn an import failure into a sentence that says what to do."""
+    text = str(exc)
+    if isinstance(exc, (GmailAuthenticationError, GmailRateLimitError)):
+        return text
+    if isinstance(exc, HttpError):
+        status_code = getattr(exc.resp, "status", None)
+        if status_code == 401:
+            return "Google rejected this account's sign-in. Reconnect it in Settings."
+        if status_code == 403 and ("accessNotConfigured" in text or "has not been used" in text or "is disabled" in text):
+            return ("The Gmail API is not enabled in your Google Cloud project. Enable it under APIs & Services > Library > "
+                    "Gmail API, wait a minute, and import again.")
+        if status_code == 403:
+            return ("Google refused access to this mailbox (403). Reconnect the account; if it keeps failing, make sure it "
+                    "is a test user of your Google Cloud app.")
+        return f"Gmail returned an error ({status_code}). Your progress is saved; try Continue in a few minutes."
+    if "invalid_grant" in text:
+        return ("This account's sign-in expired or was revoked. Google ends test-user sign-ins after 7 days; reconnect it, "
+                "or publish the app in Google Cloud to stop this.")
+    return text[:300] or type(exc).__name__
+
+
+def _summary(counts: dict[str, int]) -> str:
+    parts = [f"{counts['new']:,} new" if counts["new"] else "no new emails"]
+    if counts["updated"]:
+        parts.append(f"{counts['updated']:,} updated")
+    if counts["removed"]:
+        parts.append(f"{counts['removed']:,} removed")
+    if counts["failed"]:
+        parts.append(f"{counts['failed']:,} to retry")
+    return ", ".join(parts)
+
+
+def _record_result(account_id: int, *, result: str | None, error: str | None) -> None:
+    with SessionLocal() as db:
+        state = db.get(SyncState, account_id) or SyncState(id=account_id, status="connected")
+        state.last_attempt_at = datetime.now(UTC)
+        state.last_result = result
+        state.last_error = error
+        db.add(state)
+        db.commit()
+
+
 def _import_emails(job_id: int, account_ids: list[int], full_resync: bool, continue_sync: bool) -> None:
-    """Import only, one account after another. Analysis is a separate job."""
-    failures: list[str] = []
+    """Import only, one account after another. Analysis is a separate job.
+
+    Each account's outcome is saved on its SyncState, so Settings can show what
+    happened per account. One failing account does not stop the others.
+    """
+    results: list[tuple[str, dict[str, int] | None, str | None]] = []
     for index, account_id in enumerate(account_ids):
         if index:
             job_runner.check_pause(job_id)
         with SessionLocal() as db:
             email = db.get(GmailAccount, account_id).email
-        if len(account_ids) > 1:
-            job_runner.set_progress(job_id, message=f"Importing {email} ({index + 1} of {len(account_ids)})")
+        position = f" ({index + 1} of {len(account_ids)})" if len(account_ids) > 1 else ""
+        job_runner.set_progress(job_id, message=f"Importing {email}{position}")
+        service = GmailSyncService(account_id=account_id)
         try:
-            GmailSyncService(account_id=account_id).run(job_id, force_full=full_resync, continue_sync=continue_sync)
-            _run_cleanup_rules(job_id, account_id)
+            service.run(job_id, force_full=full_resync, continue_sync=continue_sync)
+        except JobPaused:
+            _record_result(account_id, result=f"Paused: {_summary(service.counts)} so far", error=None)
+            logger.info("Import of %s paused: %s so far", email, _summary(service.counts))
+            raise
         except Exception as exc:
-            if len(account_ids) == 1 or isinstance(exc, JobPaused):
-                raise
-            logger.exception("Import failed for account %s", account_id)
-            failures.append(f"{email}: {str(exc)[:160]}")
+            reason = describe_import_error(exc)
+            logger.exception("Import of %s (account %s, %s) failed: %s", email, account_id, service.mode, reason)
+            _record_result(account_id, result=_summary(service.counts) if any(service.counts.values()) else None, error=reason)
+            results.append((email, None, reason))
+            continue
+        summary = _summary(service.counts)
+        logger.info("Import of %s (account %s, %s) finished: %s", email, account_id, service.mode, summary)
+        _record_result(account_id, result=f"{service.mode.capitalize()}: {summary}", error=None)
+        results.append((email, service.counts, None))
+        _run_cleanup_rules(job_id, account_id)
+
     with SessionLocal() as db:
         scan_archive_promotions(db, account_ids)
         pending = pending_analysis_count(db)
-    message = f"Import finished. {pending:,} emails are waiting for analysis." if pending else "Import finished. Every email is analyzed."
-    if failures:
-        raise RuntimeError(f"{message} Some accounts failed: " + "; ".join(failures))
+    succeeded = [(email, counts) for email, counts, error in results if counts is not None]
+    failed = [(email, error) for email, counts, error in results if error is not None]
+    new_total = sum(counts["new"] for _, counts in succeeded)
+    message = f"Imported {new_total:,} new emails." if new_total else "No new emails since the last import."
+    if len(succeeded) > 1:
+        message += " " + " · ".join(f"{email}: {_summary(counts)}" for email, counts in succeeded) + "."
+    if pending:
+        message += f" {pending:,} waiting for analysis."
+    if failed:
+        problems = " ".join(f"{email}: {error}" for email, error in failed)
+        if not succeeded:
+            raise RuntimeError(problems)
+        message += f" Could not import {problems}"
     job_runner.set_progress(job_id, message=message)
 
 
