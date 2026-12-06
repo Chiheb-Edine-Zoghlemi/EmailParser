@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from googleapiclient.errors import HttpError
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -81,6 +81,22 @@ def _email_query(gmail_id: str, account_id: int | None):
     if account_id is not None:
         query = query.where(Email.account_id == account_id)
     return query
+
+
+def _mailbox_total(gmail) -> int | None:
+    """How many messages a full import will read: all mail minus Spam and Trash.
+
+    The message list's resultSizeEstimate is unreliable (it often reports about
+    201 however large the mailbox is), so count once from the profile and labels.
+    """
+    try:
+        total = int(_execute(gmail.users().getProfile(userId="me")).get("messagesTotal") or 0)
+        for label in ("SPAM", "TRASH"):
+            total -= int(_execute(gmail.users().labels().get(userId="me", id=label)).get("messagesTotal") or 0)
+    except Exception:
+        logger.warning("Could not count the mailbox; showing Gmail's estimate instead", exc_info=True)
+        return None
+    return max(total, 0)
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -257,6 +273,19 @@ class GmailSyncService:
             state.status = "syncing"
             db.commit()
 
+        mailbox_total = _mailbox_total(gmail)
+        with SessionLocal() as db:
+            # A resumed import already saved part of the mailbox under this generation.
+            already = int(db.scalar(
+                select(func.count(Email.id)).where(Email.account_id == self.account_id, Email.sync_generation == generation)
+            ) or 0)
+        if mailbox_total is not None:
+            job_runner.set_progress(
+                job_id,
+                total_delta=max(mailbox_total, already),
+                completed_delta=already,
+                message=f"Importing {mailbox_total:,} emails" + (f" ({already:,} already saved)" if already else ""),
+            )
         estimate = 0
         try:
             while True:
@@ -268,8 +297,9 @@ class GmailSyncService:
                         pageToken=page_token,
                     )
                 )
-                estimate = max(estimate, int(response.get("resultSizeEstimate") or 0))
-                job_runner.set_progress(job_id, total_items=estimate, message=f"Found about {estimate:,} emails")
+                if mailbox_total is None:
+                    estimate = max(estimate, int(response.get("resultSizeEstimate") or 0))
+                    job_runner.set_progress(job_id, total_items=estimate, message=f"Found about {estimate:,} emails")
                 message_refs = response.get("messages") or []
                 details: list[dict] = []
                 failed_page = 0
@@ -308,11 +338,12 @@ class GmailSyncService:
                     db.commit()
 
                 processed = len(details) + len(deleted_ids)
+                already += processed
                 job_runner.set_progress(
                     job_id,
                     failed_delta=failed_page,
                     completed_delta=processed,
-                    message=f"Processed another {processed:,} emails",
+                    message=f"Imported {already:,} of {mailbox_total:,} emails" if mailbox_total is not None else f"Imported {already:,} emails",
                 )
                 if on_batch_complete and details:
                     on_batch_complete({str(detail.get("id")) for detail in details if detail.get("id")})
@@ -341,7 +372,7 @@ class GmailSyncService:
                 state.full_sync_page_token = None
                 state.full_sync_base_history_id = None
                 db.commit()
-            job_runner.set_progress(job_id, message=f"Synced {estimate:,} emails")
+            job_runner.set_progress(job_id, message="Every email from this account is imported")
         except Exception:
             with SessionLocal() as db:
                 state = _sync_state(db, self.account_id)

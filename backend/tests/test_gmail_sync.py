@@ -145,3 +145,61 @@ def test_incremental_sync_fetches_only_changed_messages(isolated_sync_db):
         assert state is not None
         assert state.history_id == "history-2"
         assert state.last_successful_sync_at is not None
+
+
+class CountingGmail:
+    """A mailbox of 250 messages (30 spam, 20 trash) whose list API underestimates."""
+
+    def __init__(self, pages):
+        self.pages = pages
+
+    def users(self):
+        return self
+
+    def getProfile(self, **_kwargs):
+        return FakeRequest({"emailAddress": "me@example.test", "historyId": "h1", "messagesTotal": 250})
+
+    def labels(self):
+        return self
+
+    def messages(self):
+        return self
+
+    def get(self, *, id, **kwargs):
+        if "userId" in kwargs and id in {"SPAM", "TRASH"}:
+            return FakeRequest({"messagesTotal": 30 if id == "SPAM" else 20})
+        return FakeRequest(_message(id))
+
+    def list(self, pageToken=None, **_kwargs):
+        return FakeRequest(self.pages[pageToken])
+
+
+def test_import_progress_uses_the_real_mailbox_total(isolated_sync_db, monkeypatch):
+    progress = []
+    monkeypatch.setattr(job_runner, "set_progress", lambda *_args, **kwargs: progress.append(kwargs))
+    pages = {
+        None: {"messages": [{"id": "m1"}], "nextPageToken": "p2", "resultSizeEstimate": 201},
+        "p2": {"messages": [{"id": "m2"}], "resultSizeEstimate": 201},
+    }
+
+    sync_module.GmailSyncService(gmail=CountingGmail(pages)).run(job_id=21)
+
+    totals = [item for item in progress if item.get("total_delta")]
+    assert totals == [{"total_delta": 200, "completed_delta": 0, "message": "Importing 200 emails"}]
+    assert not any(item.get("total_items") == 201 for item in progress)
+    assert [item["message"] for item in progress if item.get("completed_delta")] == ["Imported 1 of 200 emails", "Imported 2 of 200 emails"]
+
+
+def test_resumed_import_counts_emails_already_saved(isolated_sync_db, monkeypatch):
+    progress = []
+    monkeypatch.setattr(job_runner, "set_progress", lambda *_args, **kwargs: progress.append(kwargs))
+    with isolated_sync_db() as db:
+        db.add(SyncState(id=1, status="sync_incomplete", full_sync_generation="gen-1", full_sync_page_token="p2", full_sync_base_history_id="h1"))
+        db.add(Email(gmail_id="m1", account_id=1, sender_email="a@b", sync_generation="gen-1"))
+        db.commit()
+    pages = {"p2": {"messages": [{"id": "m2"}], "resultSizeEstimate": 201}}
+
+    sync_module.GmailSyncService(gmail=CountingGmail(pages)).run(job_id=22, continue_sync=True)
+
+    assert {"total_delta": 200, "completed_delta": 1, "message": "Importing 200 emails (1 already saved)"} in progress
+    assert any(item.get("message") == "Imported 2 of 200 emails" for item in progress)
